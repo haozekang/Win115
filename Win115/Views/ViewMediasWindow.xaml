@@ -3,6 +3,7 @@
     x:Class="Win115.Views.ViewMediasWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:animations="using:CommunityToolkit.WinUI.Animations"
     xmlns:controls="using:CommunityToolkit.WinUI.Controls"
     xmlns:cvt="using:Win115.Converters"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
@@ -20,14 +21,44 @@
         <DesktopAcrylicBackdrop />
     </Window.SystemBackdrop>
 
-    <Grid>
+    <Grid x:Name="rootGrid" KeyboardAcceleratorPlacementMode="Hidden">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="Left" Invoked="RewindAccelerator_Invoked" />
+            <KeyboardAccelerator Key="Right" Invoked="ForwardAccelerator_Invoked" />
+            <KeyboardAccelerator Key="Enter" Invoked="EnterFullScreenAccelerator_Invoked" />
+            <KeyboardAccelerator Key="Escape" Invoked="ExitFullScreenAccelerator_Invoked" />
+        </Grid.KeyboardAccelerators>
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
+            <RowDefinition x:Name="titleBarRow" Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
         <Grid.Resources>
             <cvt:BoolVisibilityConverter x:Key="BoolVisibilityConverter" />
+            <animations:ImplicitAnimationSet x:Key="ShowControlsTransitions">
+                <animations:TranslationAnimation
+                    EasingMode="EaseOut"
+                    From="0,24,0"
+                    To="0,0,0"
+                    Duration="0:0:0.25" />
+                <animations:OpacityAnimation
+                    EasingMode="EaseOut"
+                    From="0"
+                    To="1"
+                    Duration="0:0:0.2" />
+            </animations:ImplicitAnimationSet>
+            <animations:ImplicitAnimationSet x:Key="HideControlsTransitions">
+                <animations:TranslationAnimation
+                    EasingMode="EaseOut"
+                    From="0,0,0"
+                    To="0,24,0"
+                    Duration="0:0:0.3" />
+                <animations:OpacityAnimation
+                    EasingMode="EaseOut"
+                    From="1"
+                    To="0"
+                    Duration="0:0:0.2" />
+            </animations:ImplicitAnimationSet>
         </Grid.Resources>
         <TitleBar
             x:Name="titleBar"
@@ -92,22 +123,7 @@
             IsPaneOpen="False"
             OpenPaneLength="300"
             PanePlacement="Right">
-            <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="*" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-                <InfoBar
-                    x:Name="msgBar"
-                    Margin="0,10,0,0"
-                    HorizontalAlignment="Center"
-                    Background="{ThemeResource AppBarBackgroundThemeBrush}"
-                    Canvas.ZIndex="9999"
-                    Foreground="{ThemeResource AppBarItemForegroundThemeBrush}"
-                    IsClosable="True"
-                    IsOpen="False"
-                    Message=""
-                    Severity="Informational" />
+            <Grid Background="Black">
                 <!--<vlc:VideoView
                     x:Name="sc"
                     Margin="0,0,0,0"
@@ -119,14 +135,38 @@
                     AreTransportControlsEnabled="False"
                     AutoPlay="True"
                     Visibility="{x:Bind _viewModel.MediaLoadedVisibility, Mode=OneWay}" />
+                <Grid
+                    x:Name="videoHitArea"
+                    Background="Transparent"
+                    DoubleTapped="VideoArea_DoubleTapped" />
                 <ProgressRing
-                    Grid.Row="0"
                     IsActive="{x:Bind _viewModel.IsMediaLoading, Mode=OneWay}"
                     Visibility="{x:Bind _viewModel.MediaLoadingVisibility, Mode=OneWay}" />
-                <Border Grid.Row="1">
-                    <Grid Margin="10,5">
+                <InfoBar
+                    x:Name="msgBar"
+                    Margin="0,10,0,0"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Top"
+                    Background="{ThemeResource AppBarBackgroundThemeBrush}"
+                    Foreground="{ThemeResource AppBarItemForegroundThemeBrush}"
+                    IsClosable="True"
+                    IsOpen="False"
+                    Message=""
+                    Severity="Informational" />
+                <Border
+                    x:Name="playbackControls"
+                    Margin="16,0,16,16"
+                    Padding="8,4"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Bottom"
+                    Canvas.ZIndex="1"
+                    animations:Implicit.HideAnimations="{StaticResource HideControlsTransitions}"
+                    Background="{ThemeResource AcrylicInAppFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource SurfaceStrokeColorFlyoutBrush}"
+                    BorderThickness="1"
+                    CornerRadius="{ThemeResource OverlayCornerRadius}">
+                    <Grid Margin="8,4">
                         <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
@@ -135,42 +175,108 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <!--<Slider
-                            x:Name="slider"
+                        <TextBlock
+                            x:Name="txtPosition"
                             Grid.Row="0"
-                            Grid.ColumnSpan="3"
-                            Margin="0,5,0,0"
-                            ManipulationMode="All"
-                            ValueChanged="slider_ValueChanged" />
-                        <TextBlock
-                            Grid.Row="1"
                             Grid.Column="0"
-                            Margin="0,8,0,0"
-                            Text="0:00:00" />
+                            MinWidth="42"
+                            Margin="4,0,8,0"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            Text="00:00" />
+                        <Slider
+                            x:Name="sliderProgress"
+                            Grid.Row="0"
+                            Grid.Column="1"
+                            VerticalAlignment="Center"
+                            IsEnabled="False"
+                            IsTabStop="False"
+                            IsThumbToolTipEnabled="False"
+                            Maximum="1"
+                            Minimum="0"
+                            StepFrequency="0.5"
+                            ToolTipService.ToolTip="拖动调节播放进度"
+                            Value="0"
+                            ValueChanged="sliderProgress_ValueChanged" />
                         <TextBlock
-                            Grid.Row="1"
+                            x:Name="txtDuration"
+                            Grid.Row="0"
                             Grid.Column="2"
-                            Margin="0,8,0,0"
-                            Text="0:00:00" />-->
+                            MinWidth="42"
+                            Margin="8,0,4,0"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            Text="00:00" />
                         <StackPanel
-                            Grid.Row="2"
+                            Grid.Row="1"
                             Grid.Column="0"
                             Orientation="Horizontal">
-                            <!--<AppBarButton
+                            <AppBarButton
+                                x:Name="btn_volume"
                                 Width="42"
                                 MinWidth="28"
                                 MinHeight="28"
-                                Margin="0,0,0,0"
                                 Padding="0,0,0,0"
-                                Click="btn_volume_Click"
-                                Icon="Volume"
-                                LabelPosition="Collapsed" />-->
+                                IsTabStop="False"
+                                LabelPosition="Collapsed"
+                                ToolTipService.ToolTip="音量">
+                                <AppBarButton.Icon>
+                                    <FontIcon x:Name="iconVolume" Glyph="&#xE767;" />
+                                </AppBarButton.Icon>
+                                <AppBarButton.Flyout>
+                                    <Flyout
+                                        x:Name="volumeFlyout"
+                                        Opening="volumeFlyout_Opening"
+                                        Placement="Top">
+                                        <Flyout.FlyoutPresenterStyle>
+                                            <Style TargetType="FlyoutPresenter">
+                                                <Setter Property="MinWidth" Value="48" />
+                                                <Setter Property="Padding" Value="10,12" />
+                                            </Style>
+                                        </Flyout.FlyoutPresenterStyle>
+                                        <StackPanel
+                                            MinWidth="40"
+                                            HorizontalAlignment="Center"
+                                            Spacing="8">
+                                            <TextBlock
+                                                x:Name="txtVolume"
+                                                HorizontalAlignment="Center"
+                                                FontSize="12"
+                                                Text="100%" />
+                                            <Slider
+                                                x:Name="sliderVolume"
+                                                Width="28"
+                                                Height="140"
+                                                HorizontalAlignment="Center"
+                                                IsThumbToolTipEnabled="False"
+                                                Maximum="100"
+                                                Minimum="0"
+                                                Orientation="Vertical"
+                                                StepFrequency="1"
+                                                Value="100"
+                                                ValueChanged="sliderVolume_ValueChanged" />
+                                        </StackPanel>
+                                    </Flyout>
+                                </AppBarButton.Flyout>
+                            </AppBarButton>
                         </StackPanel>
                         <StackPanel
-                            Grid.Row="2"
+                            Grid.Row="1"
                             Grid.Column="1"
                             HorizontalAlignment="Center"
                             Orientation="Horizontal">
+                            <AppBarButton
+                                x:Name="btn_rewind"
+                                Width="42"
+                                MinWidth="28"
+                                MinHeight="28"
+                                Padding="0,0,0,0"
+                                Command="{x:Bind Rewind15Command}"
+                                Icon="Previous"
+                                IsTabStop="False"
+                                LabelPosition="Collapsed"
+                                ToolTipService.ToolTip="后退 15 秒" />
                             <AppBarButton
                                 x:Name="btn_play"
                                 Width="42"
@@ -179,6 +285,7 @@
                                 Padding="0,0,0,0"
                                 Click="btn_play_Click"
                                 Icon="Play"
+                                IsTabStop="False"
                                 LabelPosition="Collapsed"
                                 Visibility="{x:Bind _viewModel.PlayButtonVisibility, Mode=OneWay}" />
                             <AppBarButton
@@ -189,13 +296,36 @@
                                 Padding="0,0,0,0"
                                 Click="btn_pause_Click"
                                 Icon="Pause"
+                                IsTabStop="False"
                                 LabelPosition="Collapsed"
                                 Visibility="{x:Bind _viewModel.PauseButtonVisibility, Mode=OneWay}" />
+                            <AppBarButton
+                                x:Name="btn_forward"
+                                Width="42"
+                                MinWidth="28"
+                                MinHeight="28"
+                                Padding="0,0,0,0"
+                                Command="{x:Bind Forward15Command}"
+                                Icon="Next"
+                                IsTabStop="False"
+                                LabelPosition="Collapsed"
+                                ToolTipService.ToolTip="前进 15 秒" />
                         </StackPanel>
                         <StackPanel
-                            Grid.Row="2"
+                            Grid.Row="1"
                             Grid.Column="2"
                             Orientation="Horizontal">
+                            <AppBarButton
+                                x:Name="btn_fullscreen"
+                                Width="42"
+                                MinWidth="28"
+                                MinHeight="28"
+                                Padding="0,0,0,0"
+                                Command="{x:Bind ToggleFullScreenCommand}"
+                                Icon="FullScreen"
+                                IsTabStop="False"
+                                LabelPosition="Collapsed"
+                                ToolTipService.ToolTip="全屏" />
                             <AppBarButton
                                 Width="42"
                                 MinWidth="28"
@@ -203,6 +333,7 @@
                                 Padding="0,0,0,0"
                                 Click="btn_list_Click"
                                 Icon="List"
+                                IsTabStop="False"
                                 LabelPosition="Collapsed" />
                         </StackPanel>
                     </Grid>

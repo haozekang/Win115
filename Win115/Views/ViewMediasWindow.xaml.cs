@@ -1,10 +1,16 @@
+using CommunityToolkit.Mvvm.Input;
+using CommunityToolkit.WinUI.Animations;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using RestSharp;
 using System;
+using System.Globalization;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Tanovo.ExtensionMethods;
 using Win115.Dtos;
@@ -13,6 +19,7 @@ using Win115.Models;
 using Win115.Properties;
 using Win115.ViewModels;
 using Windows.Media.Core;
+using Windows.Media.Playback;
 using WinRT.Interop;
 using JsonSerializer = System.Text.Json.JsonSerializer;
 
@@ -28,6 +35,28 @@ namespace Win115.Views
     {
         private ViewMediasViewModel _viewModel;
         private UserInfoModel? _user;
+        private bool _isClosed;
+        private CancellationTokenSource? _loadCts;
+        private double _volume = 1.0;
+        private bool _suppressVolumeChange;
+        private bool _suppressProgressChange;
+        private bool _isUserSeeking;
+        private bool _progressTrackingEnabled;
+        private int _playbackSessionId;
+        private long _pendingSeekSeconds;
+        private long _lastProgressUiTick;
+        private TimeSpan _duration = TimeSpan.Zero;
+        private MediaPlayer? _hookedPlayer;
+        private readonly AppWindow _appWindow;
+        private AppWindowPresenterKind _restorePresenterKind = AppWindowPresenterKind.Overlapped;
+        private bool _restoreMaximized;
+        private readonly DispatcherTimer _controlsIdleTimer = new() { Interval = TimeSpan.FromSeconds(5) };
+        private bool _pointerOverControls;
+
+        /// <summary>
+        /// 当前窗口是否处于全屏演示模式
+        /// </summary>
+        private bool IsFullScreen => _appWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
 
         public ViewMediasWindow(ViewMediasViewModel viewModel)
         {
@@ -37,20 +66,36 @@ namespace Win115.Views
             InitializeComponent();
 
             this.SetTitleBar(titleBar);
+            Closed += ViewMediasWindow_Closed;
+            rootGrid.Loaded += RootGrid_Loaded;
+            rootGrid.PointerMoved += RootGrid_PointerActivity;
+            rootGrid.PointerPressed += RootGrid_PointerActivity;
+            playbackControls.PointerEntered += PlaybackControls_PointerEntered;
+            playbackControls.PointerExited += PlaybackControls_PointerExited;
+            _controlsIdleTimer.Tick += ControlsIdleTimer_Tick;
+            sliderProgress.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(sliderProgress_PointerPressed), true);
+            sliderProgress.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(sliderProgress_PointerReleased), true);
+            sliderProgress.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(sliderProgress_PointerCaptureLost), true);
 
             var hwnd = WindowNative.GetWindowHandle(this);
             var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
-            var appWindow = AppWindow.GetFromWindowId(windowId);
+            _appWindow = AppWindow.GetFromWindowId(windowId);
 
-            if (appWindow.Presenter is OverlappedPresenter presenter)
+            if (_appWindow.Presenter is OverlappedPresenter presenter)
             {
                 presenter.SetBorderAndTitleBar(true, false);
             }
-            appWindow.SetIcon("Assets/favicon.ico");
+            _appWindow.SetIcon("Assets/favicon.ico");
+            _appWindow.Changed += AppWindow_Changed;
         }
 
         private async void lv_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            _loadCts?.Cancel();
+            _loadCts?.Dispose();
+            _loadCts = new CancellationTokenSource();
+            var token = _loadCts.Token;
+
             _viewModel.IsMediaLoading = true;
             var item = lv.SelectedItem as MyFileItemModel;
             _viewModel.SelectedMediaItem = item;
@@ -71,6 +116,10 @@ namespace Win115.Views
             var reqHistory = new RestRequest(ApiResource.OpenVideoHistory);
             reqHistory.AddQueryParameter("pick_code", item.PickCode);
             var resHistory = await App.ProApiClient.GetAsync(reqHistory);
+            if (IsPlaybackSessionInvalid(token))
+            {
+                return;
+            }
             if (!resHistory.IsSuccessful || resHistory.Content.IsBlank())
             {
                 return;
@@ -131,6 +180,10 @@ namespace Win115.Views
             var reqPlay = new RestRequest(ApiResource.OpenVideoPlay);
             reqPlay.AddQueryParameter("pick_code", item.PickCode);
         lab: resPlay = await App.ProApiClient.GetAsync(reqPlay);
+            if (IsPlaybackSessionInvalid(token))
+            {
+                return;
+            }
             if (!resPlay.IsSuccessful || resPlay.Content.IsBlank())
             {
                 return;
@@ -164,7 +217,18 @@ namespace Win115.Views
                 }
                 if (dtoPlay.Code == 409)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(1));
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(1), token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    if (IsPlaybackSessionInvalid(token))
+                    {
+                        return;
+                    }
                     goto lab;
                 }
                 return;
@@ -192,7 +256,23 @@ namespace Win115.Views
                 _viewModel.IsMediaLoading = false;
                 return;
             }
+            if (IsPlaybackSessionInvalid(token))
+            {
+                return;
+            }
+            ResetProgressUi();
+            _pendingSeekSeconds = playTimeSeconds;
+            if (double.TryParse(dtoPlay.Data.PlayLong, NumberStyles.Float, CultureInfo.InvariantCulture, out double playLongSeconds) && playLongSeconds > 0)
+            {
+                ApplyDuration(TimeSpan.FromSeconds(playLongSeconds));
+                if (_pendingSeekSeconds > 0)
+                {
+                    UpdateProgressUi(TimeSpan.FromSeconds(_pendingSeekSeconds), _duration);
+                }
+            }
+            EnsurePlaybackEvents();
             sc.Source = MediaSource.CreateFromUri(new Uri(videoUrl));
+            ApplyVolume();
             _viewModel.IsMediaLoading = false;
             _viewModel.UpdateUI(true);
         }
@@ -213,13 +293,20 @@ namespace Win115.Views
             lv.ScrollIntoView(selectedItem);
         }
 
+        private void RootGrid_Loaded(object sender, RoutedEventArgs e)
+        {
+            rootGrid.Focus(FocusState.Programmatic);
+            // 首次打开不播放 Show 动画，避免 Offset/Translation 把控制栏钉到顶部
+            if (rootGrid.Resources["ShowControlsTransitions"] is ImplicitAnimationSet showAnimations)
+            {
+                Implicit.SetShowAnimations(playbackControls, showAnimations);
+            }
+            ResetControlsIdleTimer();
+        }
+
         private void btn_max_Click(object sender, RoutedEventArgs e)
         {
-            var hwnd = WindowNative.GetWindowHandle(this);
-            var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
-            var appWindow = AppWindow.GetFromWindowId(windowId);
-
-            if (appWindow.Presenter is OverlappedPresenter presenter)
+            if (_appWindow.Presenter is OverlappedPresenter presenter)
             {
                 if (presenter.State != OverlappedPresenterState.Maximized)
                 {
@@ -237,13 +324,386 @@ namespace Win115.Views
             this.Close();
         }
 
+        private void ViewMediasWindow_Closed(object sender, WindowEventArgs args)
+        {
+            _isClosed = true;
+            _appWindow.Changed -= AppWindow_Changed;
+            rootGrid.Loaded -= RootGrid_Loaded;
+            rootGrid.PointerMoved -= RootGrid_PointerActivity;
+            rootGrid.PointerPressed -= RootGrid_PointerActivity;
+            playbackControls.PointerEntered -= PlaybackControls_PointerEntered;
+            playbackControls.PointerExited -= PlaybackControls_PointerExited;
+            _controlsIdleTimer.Stop();
+            _controlsIdleTimer.Tick -= ControlsIdleTimer_Tick;
+            _loadCts?.Cancel();
+            _loadCts?.Dispose();
+            _loadCts = null;
+            StopAndReleasePlayback();
+        }
+
+        private bool IsPlaybackSessionInvalid(CancellationToken token)
+        {
+            return _isClosed || token.IsCancellationRequested;
+        }
+
+        private void StopAndReleasePlayback()
+        {
+            try
+            {
+                DetachPlaybackEvents();
+                MediaPlayer? player = sc.MediaPlayer;
+                if (player is not null)
+                {
+                    player.Pause();
+                    player.Source = null;
+                }
+                sc.Source = null;
+                sc.SetMediaPlayer(null);
+                player?.Dispose();
+            }
+            catch
+            {
+            }
+            ResetProgressUi();
+            _viewModel.UpdateUI(false);
+        }
+
         private void btn_list_Click(object sender, RoutedEventArgs e)
         {
             sv.IsPaneOpen = !sv.IsPaneOpen;
         }
 
+        private void volumeFlyout_Opening(object sender, object e)
+        {
+            _suppressVolumeChange = true;
+            try
+            {
+                double percent = Math.Clamp(_volume * 100, 0, 100);
+                sliderVolume.Value = percent;
+                UpdateVolumeUi(percent);
+            }
+            finally
+            {
+                _suppressVolumeChange = false;
+            }
+        }
+
+        private void sliderVolume_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+        {
+            if (_suppressVolumeChange)
+            {
+                return;
+            }
+
+            double percent = Math.Clamp(e.NewValue, 0, 100);
+            _volume = percent / 100.0;
+            UpdateVolumeUi(percent);
+            ApplyVolume();
+        }
+
+        private void ApplyVolume()
+        {
+            MediaPlayer? player = sc.MediaPlayer;
+            if (player is null)
+            {
+                return;
+            }
+
+            player.Volume = _volume;
+            player.IsMuted = _volume <= 0;
+        }
+
+        private void UpdateVolumeUi(double percent)
+        {
+            int display = (int)Math.Round(percent);
+            if (txtVolume is not null)
+            {
+                txtVolume.Text = $"{display}%";
+            }
+            if (iconVolume is not null)
+            {
+                iconVolume.Glyph = percent <= 0
+                    ? "\uE74F"
+                    : percent < 34
+                        ? "\uE993"
+                        : percent < 67
+                            ? "\uE994"
+                            : "\uE995";
+            }
+            if (btn_volume is not null)
+            {
+                ToolTipService.SetToolTip(btn_volume, $"音量 {display}%");
+            }
+        }
+
+        private bool CanSeekRelative() => !_isClosed && sc.MediaPlayer is not null && _duration > TimeSpan.Zero;
+
+        /// <summary>
+        /// 后退 15 秒；左右方向键与按钮共用此命令
+        /// </summary>
+        [RelayCommand(CanExecute = nameof(CanSeekRelative))]
+        private void Rewind15()
+        {
+            SeekRelative(TimeSpan.FromSeconds(-15));
+            NotifyUserActivity();
+        }
+
+        /// <summary>
+        /// 前进 15 秒；左右方向键与按钮共用此命令
+        /// </summary>
+        [RelayCommand(CanExecute = nameof(CanSeekRelative))]
+        private void Forward15()
+        {
+            SeekRelative(TimeSpan.FromSeconds(15));
+            NotifyUserActivity();
+        }
+
+        /// <summary>
+        /// 相对当前进度跳转，并限制在 [0, 时长] 范围内
+        /// </summary>
+        private void SeekRelative(TimeSpan offset)
+        {
+            MediaPlayer? player = sc.MediaPlayer;
+            if (player is null)
+            {
+                return;
+            }
+
+            TimeSpan duration = player.PlaybackSession.NaturalDuration;
+            if (duration <= TimeSpan.Zero)
+            {
+                duration = _duration;
+            }
+
+            TimeSpan target = player.PlaybackSession.Position + offset;
+            if (target < TimeSpan.Zero)
+            {
+                target = TimeSpan.Zero;
+            }
+            if (duration > TimeSpan.Zero && target > duration)
+            {
+                target = duration;
+            }
+
+            _pendingSeekSeconds = 0;
+            player.PlaybackSession.Position = target;
+            UpdateProgressUi(target, duration);
+        }
+
+        private void NotifySeekCommandStateChanged()
+        {
+            Rewind15Command.NotifyCanExecuteChanged();
+            Forward15Command.NotifyCanExecuteChanged();
+        }
+
+        private bool CanEnterFullScreen() => !_isClosed && !IsFullScreen;
+
+        private bool CanExitFullScreen() => !_isClosed && IsFullScreen;
+
+        /// <summary>
+        /// 进入全屏；Enter 键使用此命令
+        /// </summary>
+        [RelayCommand(CanExecute = nameof(CanEnterFullScreen))]
+        private void EnterFullScreen()
+        {
+            if (IsFullScreen)
+            {
+                return;
+            }
+
+            _restorePresenterKind = _appWindow.Presenter.Kind;
+            _restoreMaximized = _appWindow.Presenter is OverlappedPresenter overlapped
+                && overlapped.State == OverlappedPresenterState.Maximized;
+            _appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+        }
+
+        /// <summary>
+        /// 退出全屏并恢复进入前的窗口尺寸；Esc 使用此命令
+        /// </summary>
+        [RelayCommand(CanExecute = nameof(CanExitFullScreen))]
+        private void ExitFullScreen()
+        {
+            if (!IsFullScreen)
+            {
+                return;
+            }
+
+            _appWindow.SetPresenter(_restorePresenterKind);
+            if (_restoreMaximized && _appWindow.Presenter is OverlappedPresenter presenter)
+            {
+                presenter.Maximize();
+            }
+        }
+
+        /// <summary>
+        /// 切换全屏；全屏按钮与双击播放区域使用此命令
+        /// </summary>
+        [RelayCommand]
+        private void ToggleFullScreen()
+        {
+            if (IsFullScreen)
+            {
+                ExitFullScreen();
+            }
+            else
+            {
+                EnterFullScreen();
+            }
+        }
+
+        private void VideoArea_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+        {
+            if (ToggleFullScreenCommand.CanExecute(null))
+            {
+                ToggleFullScreenCommand.Execute(null);
+            }
+            e.Handled = true;
+        }
+
+        private void RewindAccelerator_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+        {
+            if (Rewind15Command.CanExecute(null))
+            {
+                Rewind15Command.Execute(null);
+                args.Handled = true;
+            }
+        }
+
+        private void ForwardAccelerator_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+        {
+            if (Forward15Command.CanExecute(null))
+            {
+                Forward15Command.Execute(null);
+                args.Handled = true;
+            }
+        }
+
+        private void EnterFullScreenAccelerator_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+        {
+            if (EnterFullScreenCommand.CanExecute(null))
+            {
+                EnterFullScreenCommand.Execute(null);
+                args.Handled = true;
+            }
+        }
+
+        private void ExitFullScreenAccelerator_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+        {
+            if (ExitFullScreenCommand.CanExecute(null))
+            {
+                ExitFullScreenCommand.Execute(null);
+                args.Handled = true;
+            }
+        }
+
+        private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+        {
+            if (!args.DidPresenterChange)
+            {
+                return;
+            }
+
+            UpdateFullScreenUi();
+            EnterFullScreenCommand.NotifyCanExecuteChanged();
+            ExitFullScreenCommand.NotifyCanExecuteChanged();
+        }
+
+        /// <summary>
+        /// 按全屏状态更新标题栏、控制栏自动隐藏和按钮提示
+        /// </summary>
+        private void UpdateFullScreenUi()
+        {
+            bool isFullScreen = IsFullScreen;
+            titleBar.Visibility = isFullScreen ? Visibility.Collapsed : Visibility.Visible;
+            titleBarRow.Height = isFullScreen ? new GridLength(0) : GridLength.Auto;
+
+            // 全屏时必须保持内容延伸进标题栏，否则系统标题栏会露出一条顶边
+            ExtendsContentIntoTitleBar = true;
+            if (AppWindowTitleBar.IsCustomizationSupported())
+            {
+                _appWindow.TitleBar.ExtendsContentIntoTitleBar = true;
+                _appWindow.TitleBar.PreferredHeightOption = isFullScreen
+                    ? TitleBarHeightOption.Collapsed
+                    : TitleBarHeightOption.Standard;
+            }
+            if (!isFullScreen)
+            {
+                SetTitleBar(titleBar);
+            }
+
+            btn_fullscreen.Icon = new SymbolIcon(isFullScreen ? Symbol.BackToWindow : Symbol.FullScreen);
+            ToolTipService.SetToolTip(btn_fullscreen, isFullScreen ? "退出全屏" : "全屏");
+
+            ShowPlaybackControls();
+            ResetControlsIdleTimer();
+        }
+
+        private void RootGrid_PointerActivity(object sender, PointerRoutedEventArgs e)
+        {
+            NotifyUserActivity();
+        }
+
+        private void PlaybackControls_PointerEntered(object sender, PointerRoutedEventArgs e)
+        {
+            _pointerOverControls = true;
+            NotifyUserActivity();
+        }
+
+        private void PlaybackControls_PointerExited(object sender, PointerRoutedEventArgs e)
+        {
+            _pointerOverControls = false;
+            ResetControlsIdleTimer();
+        }
+
+        /// <summary>
+        /// 用户有操作时重新显示控制栏，并重置 5 秒隐藏计时
+        /// </summary>
+        private void NotifyUserActivity()
+        {
+            ShowPlaybackControls();
+            ResetControlsIdleTimer();
+        }
+
+        private void ResetControlsIdleTimer()
+        {
+            _controlsIdleTimer.Stop();
+            if (_isClosed)
+            {
+                return;
+            }
+            _controlsIdleTimer.Start();
+        }
+
+        private void ControlsIdleTimer_Tick(object? sender, object e)
+        {
+            _controlsIdleTimer.Stop();
+            if (_pointerOverControls || _isUserSeeking || volumeFlyout.IsOpen)
+            {
+                _controlsIdleTimer.Start();
+                return;
+            }
+            HidePlaybackControls();
+        }
+
+        private void ShowPlaybackControls()
+        {
+            if (playbackControls.Visibility != Visibility.Visible)
+            {
+                playbackControls.Visibility = Visibility.Visible;
+            }
+        }
+
+        private void HidePlaybackControls()
+        {
+            if (playbackControls.Visibility != Visibility.Collapsed)
+            {
+                playbackControls.Visibility = Visibility.Collapsed;
+            }
+        }
+
         private void btn_play_Click(object sender, RoutedEventArgs e)
         {
+            ApplyVolume();
             sc.MediaPlayer.Play();
             _viewModel.UpdateUI(true);
         }
@@ -251,7 +711,358 @@ namespace Win115.Views
         private void btn_pause_Click(object sender, RoutedEventArgs e)
         {
             sc.MediaPlayer.Pause();
+            RefreshProgressFromPlayer();
             _viewModel.UpdateUI(false);
+        }
+
+        private void EnsurePlaybackEvents()
+        {
+            MediaPlayer? player = sc.MediaPlayer;
+            if (player is null)
+            {
+                player = new MediaPlayer
+                {
+                    AutoPlay = true,
+                    Volume = _volume,
+                    IsMuted = _volume <= 0
+                };
+                sc.SetMediaPlayer(player);
+            }
+
+            if (ReferenceEquals(_hookedPlayer, player))
+            {
+                return;
+            }
+
+            DetachPlaybackEvents();
+            _hookedPlayer = player;
+            player.MediaOpened += MediaPlayer_MediaOpened;
+            player.MediaFailed += MediaPlayer_MediaFailed;
+            player.MediaEnded += MediaPlayer_MediaEnded;
+            player.PlaybackSession.PositionChanged += PlaybackSession_PositionChanged;
+            player.PlaybackSession.NaturalDurationChanged += PlaybackSession_NaturalDurationChanged;
+            player.PlaybackSession.PlaybackStateChanged += PlaybackSession_PlaybackStateChanged;
+            NotifySeekCommandStateChanged();
+        }
+
+        private void DetachPlaybackEvents()
+        {
+            if (_hookedPlayer is null)
+            {
+                return;
+            }
+
+            try
+            {
+                _hookedPlayer.MediaOpened -= MediaPlayer_MediaOpened;
+                _hookedPlayer.MediaFailed -= MediaPlayer_MediaFailed;
+                _hookedPlayer.MediaEnded -= MediaPlayer_MediaEnded;
+                _hookedPlayer.PlaybackSession.PositionChanged -= PlaybackSession_PositionChanged;
+                _hookedPlayer.PlaybackSession.NaturalDurationChanged -= PlaybackSession_NaturalDurationChanged;
+                _hookedPlayer.PlaybackSession.PlaybackStateChanged -= PlaybackSession_PlaybackStateChanged;
+            }
+            catch
+            {
+            }
+
+            _hookedPlayer = null;
+        }
+
+        private void MediaPlayer_MediaOpened(MediaPlayer sender, object args)
+        {
+            int sessionId = _playbackSessionId;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed || sessionId != _playbackSessionId)
+                {
+                    return;
+                }
+
+                ApplyVolume();
+                ApplyDuration(sender.PlaybackSession.NaturalDuration);
+                TryApplyPendingSeek(sender);
+                _progressTrackingEnabled = true;
+                RefreshProgressFromPlayer();
+            });
+        }
+
+        private void MediaPlayer_MediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
+        {
+            int sessionId = _playbackSessionId;
+            DispatcherQueue.TryEnqueue(async () =>
+            {
+                if (_isClosed || sessionId != _playbackSessionId)
+                {
+                    return;
+                }
+
+                _viewModel.IsMediaLoading = false;
+                _viewModel.UpdateUI(false);
+                sliderProgress.IsEnabled = false;
+                await ShowMessageBar(string.IsNullOrWhiteSpace(args.ErrorMessage) ? "视频播放失败" : args.ErrorMessage, "错误", InfoBarSeverity.Error, autoClose: TimeSpan.FromSeconds(5));
+            });
+        }
+
+        private void MediaPlayer_MediaEnded(MediaPlayer sender, object args)
+        {
+            int sessionId = _playbackSessionId;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed || sessionId != _playbackSessionId)
+                {
+                    return;
+                }
+
+                _viewModel.UpdateUI(false);
+                if (sliderProgress.Maximum > 0)
+                {
+                    UpdateProgressUi(TimeSpan.FromSeconds(sliderProgress.Maximum), _duration);
+                }
+            });
+        }
+
+        private void PlaybackSession_NaturalDurationChanged(MediaPlaybackSession sender, object args)
+        {
+            int sessionId = _playbackSessionId;
+            TimeSpan duration = sender.NaturalDuration;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed || sessionId != _playbackSessionId)
+                {
+                    return;
+                }
+
+                ApplyDuration(duration);
+                if (_hookedPlayer is not null)
+                {
+                    TryApplyPendingSeek(_hookedPlayer);
+                }
+            });
+        }
+
+        private void PlaybackSession_PlaybackStateChanged(MediaPlaybackSession sender, object args)
+        {
+            int sessionId = _playbackSessionId;
+            MediaPlaybackState state = sender.PlaybackState;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed || sessionId != _playbackSessionId)
+                {
+                    return;
+                }
+
+                bool playing = state is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening;
+                _viewModel.UpdateUI(playing);
+            });
+        }
+
+        private void PlaybackSession_PositionChanged(MediaPlaybackSession sender, object args)
+        {
+            if (_isClosed || _isUserSeeking || !_progressTrackingEnabled)
+            {
+                return;
+            }
+
+            long now = Environment.TickCount64;
+            if (now - _lastProgressUiTick < 250)
+            {
+                return;
+            }
+            _lastProgressUiTick = now;
+
+            int sessionId = _playbackSessionId;
+            TimeSpan position = sender.Position;
+            TimeSpan duration = sender.NaturalDuration;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed || _isUserSeeking || !_progressTrackingEnabled || sessionId != _playbackSessionId)
+                {
+                    return;
+                }
+
+                UpdateProgressUi(position, duration);
+            });
+        }
+
+        private void TryApplyPendingSeek(MediaPlayer player)
+        {
+            if (_pendingSeekSeconds <= 0)
+            {
+                return;
+            }
+
+            TimeSpan duration = player.PlaybackSession.NaturalDuration;
+            TimeSpan target = TimeSpan.FromSeconds(_pendingSeekSeconds);
+            if (duration > TimeSpan.Zero)
+            {
+                if (target >= duration)
+                {
+                    target = duration - TimeSpan.FromSeconds(1);
+                }
+                if (target < TimeSpan.Zero)
+                {
+                    target = TimeSpan.Zero;
+                }
+                _pendingSeekSeconds = 0;
+            }
+
+            player.PlaybackSession.Position = target;
+        }
+
+        private void ResetProgressUi()
+        {
+            _playbackSessionId++;
+            _pendingSeekSeconds = 0;
+            _duration = TimeSpan.Zero;
+            _isUserSeeking = false;
+            _progressTrackingEnabled = false;
+            _suppressProgressChange = true;
+            try
+            {
+                sliderProgress.Value = 0;
+                sliderProgress.Maximum = 1;
+                sliderProgress.IsEnabled = false;
+                txtPosition.Text = "00:00";
+                txtDuration.Text = "00:00";
+            }
+            finally
+            {
+                _suppressProgressChange = false;
+            }
+            NotifySeekCommandStateChanged();
+        }
+
+        private void ApplyDuration(TimeSpan duration)
+        {
+            if (duration <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            if (sliderProgress.IsEnabled && Math.Abs(_duration.TotalSeconds - duration.TotalSeconds) < 0.5)
+            {
+                return;
+            }
+
+            _duration = duration;
+            double seconds = duration.TotalSeconds;
+            _suppressProgressChange = true;
+            try
+            {
+                double current = sliderProgress.Value;
+                sliderProgress.Maximum = seconds;
+                if (current > seconds)
+                {
+                    sliderProgress.Value = seconds;
+                }
+                sliderProgress.IsEnabled = true;
+                txtDuration.Text = FormatPlaybackTime(duration, duration);
+                txtPosition.Text = FormatPlaybackTime(TimeSpan.FromSeconds(sliderProgress.Value), duration);
+            }
+            finally
+            {
+                _suppressProgressChange = false;
+            }
+            NotifySeekCommandStateChanged();
+        }
+
+        private void RefreshProgressFromPlayer()
+        {
+            MediaPlayer? player = sc.MediaPlayer;
+            if (player is null)
+            {
+                return;
+            }
+
+            UpdateProgressUi(player.PlaybackSession.Position, player.PlaybackSession.NaturalDuration);
+        }
+
+        private void UpdateProgressUi(TimeSpan position, TimeSpan duration)
+        {
+            if (duration > TimeSpan.Zero)
+            {
+                ApplyDuration(duration);
+            }
+
+            _suppressProgressChange = true;
+            try
+            {
+                if (_duration > TimeSpan.Zero)
+                {
+                    sliderProgress.Value = Math.Clamp(position.TotalSeconds, 0, _duration.TotalSeconds);
+                }
+                txtPosition.Text = FormatPlaybackTime(position, _duration);
+            }
+            finally
+            {
+                _suppressProgressChange = false;
+            }
+        }
+
+        private void SeekToSliderValue()
+        {
+            MediaPlayer? player = sc.MediaPlayer;
+            if (player is null || sliderProgress.Maximum <= 0)
+            {
+                return;
+            }
+
+            _pendingSeekSeconds = 0;
+            player.PlaybackSession.Position = TimeSpan.FromSeconds(sliderProgress.Value);
+        }
+
+        private void sliderProgress_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+        {
+            if (_suppressProgressChange)
+            {
+                return;
+            }
+
+            txtPosition.Text = FormatPlaybackTime(TimeSpan.FromSeconds(e.NewValue), _duration);
+            if (!_isUserSeeking)
+            {
+                SeekToSliderValue();
+            }
+        }
+
+        private void sliderProgress_PointerPressed(object sender, PointerRoutedEventArgs e)
+        {
+            _isUserSeeking = true;
+        }
+
+        private void sliderProgress_PointerReleased(object sender, PointerRoutedEventArgs e)
+        {
+            FinishUserSeek();
+        }
+
+        private void sliderProgress_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
+        {
+            FinishUserSeek();
+        }
+
+        private void FinishUserSeek()
+        {
+            if (!_isUserSeeking)
+            {
+                return;
+            }
+
+            _isUserSeeking = false;
+            SeekToSliderValue();
+        }
+
+        private static string FormatPlaybackTime(TimeSpan time, TimeSpan duration)
+        {
+            if (time < TimeSpan.Zero)
+            {
+                time = TimeSpan.Zero;
+            }
+
+            bool showHours = duration.TotalHours >= 1 || time.TotalHours >= 1;
+            int hours = (int)time.TotalHours;
+            return showHours
+                ? $"{hours}:{time.Minutes:D2}:{time.Seconds:D2}"
+                : $"{time.Minutes:D2}:{time.Seconds:D2}";
         }
 
         public async Task ShowMessageBar(string msg, string title, InfoBarSeverity severity = InfoBarSeverity.Informational, bool showClose = true, TimeSpan? autoClose = null)
