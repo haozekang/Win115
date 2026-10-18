@@ -421,6 +421,11 @@
                         Icon="{ui:FontIcon Glyph='&#xE72C;'}"
                         Text="刷新" />
                     <MenuFlyoutItem
+                        Command="{x:Bind viewModel.NewFolderCommand}"
+                        Icon="{ui:SymbolIcon Symbol=NewFolder}"
+                        IsEnabled="{x:Bind viewModel.CanDo, Mode=OneWay}"
+                        Text="新建文件夹" />
+                    <MenuFlyoutItem
                         Command="{x:Bind viewModel.UploadFileCommand}"
                         CommandParameter="{Binding .}"
                         Icon="{ui:FontIcon Glyph='&#xE898;'}"

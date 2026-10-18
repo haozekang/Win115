@@ -541,6 +541,21 @@ namespace Win115.Views
             }
         }
 
+        /// <summary>
+        /// 当前视图里实际选中的最后一项（多选时取最后加入选区的那一项），供全局 F2 使用；
+        /// 视图没有选中项时返回 null，避免使用切换页面后 ViewModel 中的残留选中状态。
+        /// </summary>
+        internal MyFileItemModel? GetLastSelectedItem()
+        {
+            if (viewModel is null || viewModel.SelectedFileItems.Count == 0)
+            {
+                return null;
+            }
+            var item = viewModel.SelectedFileItems[^1];
+            var view = viewModel.ListVisibility == Visibility.Visible ? (ListViewBase)lv : iv;
+            return view.SelectedItems.Contains(item) ? item : null;
+        }
+
         private async void lv_PointerPressed(object sender, PointerRoutedEventArgs e)
         {
             var point = e.GetCurrentPoint((UIElement)sender);

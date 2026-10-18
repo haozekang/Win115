@@ -4,9 +4,11 @@ using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -39,12 +41,16 @@ namespace Win115
         private bool _isExitConfirmationOpen;
         private bool _isExitAllowed;
         private bool _isExitRequested;
+        private bool _isRenaming;
 
         public MainWindow()
         {
             App.DispatcherQueue = this.DispatcherQueue;
             ExtendsContentIntoTitleBar = true;
             InitializeComponent();
+            // F2、F5 全局快捷键：主窗口激活时生效，按当前显示的界面分发
+            // handledEventsToo: true 保证页面内的子控件已处理按键时也能收到
+            Content.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(MainWindow_KeyDown), true);
             viewModel = App.Resolve<MainViewModel>();
             viewModel._rootFrame = RootFrame;
 
@@ -75,6 +81,92 @@ namespace Win115
             ShowWindow(windowHandle, RestoreWindowCommand);
             Activate();
             SetForegroundWindow(windowHandle);
+        }
+
+        /// <summary>
+        /// 全局快捷键：F2 重命名、F5 刷新，按当前显示的界面分发
+        /// </summary>
+        private async void MainWindow_KeyDown(object sender, KeyRoutedEventArgs e)
+        {
+            try
+            {
+                switch (e.Key)
+                {
+                    case VirtualKey.F2:
+                        await TryRenameLastSelectedFileAsync(e);
+                        break;
+                    case VirtualKey.F5:
+                        await TryRefreshCurrentPageAsync(e);
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"===>快捷键处理失败：{ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// F2：仅当当前界面是“我的文件”且已选中文件（夹）时，重命名最后选中的那一项
+        /// </summary>
+        private async Task TryRenameLastSelectedFileAsync(KeyRoutedEventArgs e)
+        {
+            if (RootFrame.Content is not MyFilesPage page)
+            {
+                return;
+            }
+            var vm = App.Resolve<MyFilesViewModel>();
+            if (!vm.CanDo || _isRenaming)
+            {
+                return;
+            }
+            // 以当前视图的实际选中项为准；多选时取最后选中的那一项
+            var item = page.GetLastSelectedItem();
+            if (item is null)
+            {
+                return;
+            }
+            e.Handled = true;
+            _isRenaming = true;
+            try
+            {
+                await vm.UpdateFileNameCommand.ExecuteAsync(item);
+            }
+            finally
+            {
+                _isRenaming = false;
+            }
+        }
+
+        /// <summary>
+        /// F5：刷新当前界面；当前界面没有刷新能力时不响应
+        /// </summary>
+        private async Task TryRefreshCurrentPageAsync(KeyRoutedEventArgs e)
+        {
+            switch (RootFrame.Content)
+            {
+                case MyFilesPage:
+                    e.Handled = true;
+                    await App.Resolve<MyFilesViewModel>().RefreshFilesCommand.ExecuteAsync(null);
+                    break;
+                case SearchFilesPage:
+                    var searchVm = App.Resolve<SearchFilesViewModel>();
+                    if (string.IsNullOrWhiteSpace(searchVm.SearchValue))
+                    {
+                        return;
+                    }
+                    e.Handled = true;
+                    await searchVm.RefreshFilesCommand.ExecuteAsync(null);
+                    break;
+                case BackStationPage:
+                    e.Handled = true;
+                    await App.Resolve<BackStationViewModel>().RefreshFilesCommand.ExecuteAsync(null);
+                    break;
+                case CloudDownloadPage:
+                    e.Handled = true;
+                    await App.Resolve<CloudDownloadViewModel>().RefreshTasksCommand.ExecuteAsync(null);
+                    break;
+            }
         }
 
         [DllImport("user32.dll")]

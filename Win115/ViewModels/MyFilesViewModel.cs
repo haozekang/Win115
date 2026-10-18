@@ -1171,7 +1171,19 @@ namespace Win115.ViewModels
                 Margin = new Thickness(5, 0, 0, 0),
             };
             content.Children.Add(txt_name);
-            txt_name.SelectAll();
+            // 文件默认只选中主干名称（不含最后的文件后缀），方便用户改名时保留后缀；文件夹则选中全部名称
+            var name = _item.Name ?? string.Empty;
+            var selectLength = name.Length;
+            if (_item.FileType == "1")
+            {
+                var dotIndex = name.LastIndexOf('.');
+                if (dotIndex > 0)
+                {
+                    selectLength = dotIndex;
+                }
+            }
+            txt_name.SelectionStart = 0;
+            txt_name.SelectionLength = selectLength;
             using var scope = App.CreateScope();
             var dialog = new ContentDialog();
             dialog.XamlRoot = App.XamlRoot;
