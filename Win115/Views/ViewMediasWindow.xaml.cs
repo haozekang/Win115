@@ -54,6 +54,11 @@ namespace Win115.Views
         private bool _pointerOverControls;
 
         /// <summary>
+        /// 是否正在从窗口模式切入全屏；用于忽略切换过程中杂散的 Presenter 变化事件
+        /// </summary>
+        private bool _enteringFullScreen;
+
+        /// <summary>
         /// 当前窗口是否处于全屏演示模式
         /// </summary>
         private bool IsFullScreen => _appWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
@@ -514,6 +519,12 @@ namespace Win115.Views
             _restorePresenterKind = _appWindow.Presenter.Kind;
             _restoreMaximized = _appWindow.Presenter is OverlappedPresenter overlapped
                 && overlapped.State == OverlappedPresenterState.Maximized;
+
+            // 必须在切换 Presenter 之前收起自定义标题栏并关闭“内容延伸到标题栏”。
+            // 全屏后已经没有标题栏可延伸，继续延伸会让 WinUI 在屏幕顶端保留 1px 白边。
+            _enteringFullScreen = true;
+            ApplyFullScreenChrome(true);
+
             _appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
         }
 
@@ -528,7 +539,12 @@ namespace Win115.Views
                 return;
             }
 
+            _enteringFullScreen = false;
             _appWindow.SetPresenter(_restorePresenterKind);
+
+            // 立即恢复窗口模式的外观，避免 Changed 事件到达前闪出系统标题栏
+            ApplyFullScreenChrome(false);
+
             if (_restoreMaximized && _appWindow.Presenter is OverlappedPresenter presenter)
             {
                 presenter.Maximize();
@@ -603,6 +619,13 @@ namespace Win115.Views
                 return;
             }
 
+            // 进入全屏时先关闭“内容延伸到标题栏”，这一操作可能触发一次 Presenter
+            // 仍是 Overlapped 的杂散事件；此时若按窗口模式恢复，白边会重新出现。
+            if (!IsFullScreen && _enteringFullScreen)
+            {
+                return;
+            }
+
             UpdateFullScreenUi();
             EnterFullScreenCommand.NotifyCanExecuteChanged();
             ExitFullScreenCommand.NotifyCanExecuteChanged();
@@ -614,28 +637,50 @@ namespace Win115.Views
         private void UpdateFullScreenUi()
         {
             bool isFullScreen = IsFullScreen;
-            titleBar.Visibility = isFullScreen ? Visibility.Collapsed : Visibility.Visible;
-            titleBarRow.Height = isFullScreen ? new GridLength(0) : GridLength.Auto;
+            if (isFullScreen)
+            {
+                _enteringFullScreen = false;
+            }
 
-            // 全屏时必须保持内容延伸进标题栏，否则系统标题栏会露出一条顶边
-            ExtendsContentIntoTitleBar = true;
-            if (AppWindowTitleBar.IsCustomizationSupported())
-            {
-                _appWindow.TitleBar.ExtendsContentIntoTitleBar = true;
-                _appWindow.TitleBar.PreferredHeightOption = isFullScreen
-                    ? TitleBarHeightOption.Collapsed
-                    : TitleBarHeightOption.Standard;
-            }
-            if (!isFullScreen)
-            {
-                SetTitleBar(titleBar);
-            }
+            ApplyFullScreenChrome(isFullScreen);
 
             btn_fullscreen.Icon = new SymbolIcon(isFullScreen ? Symbol.BackToWindow : Symbol.FullScreen);
             ToolTipService.SetToolTip(btn_fullscreen, isFullScreen ? "退出全屏" : "全屏");
 
             ShowPlaybackControls();
             ResetControlsIdleTimer();
+        }
+
+        /// <summary>
+        /// 切换全屏/窗口模式下的标题栏外观。
+        /// 全屏下不把内容延伸进标题栏：此时已没有标题栏，继续延伸会让 WinUI
+        /// 在屏幕顶端留下 1px 白边（浅色主题下尤其明显）。
+        /// </summary>
+        private void ApplyFullScreenChrome(bool isFullScreen)
+        {
+            titleBar.Visibility = isFullScreen ? Visibility.Collapsed : Visibility.Visible;
+            titleBarRow.Height = isFullScreen ? new GridLength(0) : GridLength.Auto;
+
+            if (isFullScreen)
+            {
+                // 注意：进入全屏时必须先关闭延伸再切换 Presenter，
+                // 切换之后才关闭的话白边依然存在。
+                ExtendsContentIntoTitleBar = false;
+                if (AppWindowTitleBar.IsCustomizationSupported())
+                {
+                    _appWindow.TitleBar.ExtendsContentIntoTitleBar = false;
+                }
+                return;
+            }
+
+            // 恢复窗口模式：重新把内容延伸进标题栏，并恢复自定义标题栏的拖动区域
+            ExtendsContentIntoTitleBar = true;
+            if (AppWindowTitleBar.IsCustomizationSupported())
+            {
+                _appWindow.TitleBar.ExtendsContentIntoTitleBar = true;
+                _appWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
+            }
+            SetTitleBar(titleBar);
         }
 
         private void RootGrid_PointerActivity(object sender, PointerRoutedEventArgs e)
