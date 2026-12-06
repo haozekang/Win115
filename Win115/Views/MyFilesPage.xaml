@@ -485,13 +485,21 @@
                                 Visibility="{x:Bind IsIconVisibility, Mode=OneWay}" />
                             <Image
                                 Grid.RowSpan="2"
-                                Source="{x:Bind ThumbImg, Mode=OneWay}"
+                                AutomationProperties.AutomationId="thumb"
+                                DataContextChanged="ThumbImage_DataContextChanged"
+                                EffectiveViewportChanged="ThumbImage_EffectiveViewportChanged"
+                                Loaded="ThumbImage_Loaded"
                                 Stretch="UniformToFill"
+                                Tag="{x:Bind}"
                                 Visibility="{x:Bind IsImageVisibility, Mode=OneWay}" />
                             <Image
                                 Grid.RowSpan="2"
-                                Source="{x:Bind VideoImg, Mode=OneWay}"
+                                AutomationProperties.AutomationId="video"
+                                DataContextChanged="ThumbImage_DataContextChanged"
+                                EffectiveViewportChanged="ThumbImage_EffectiveViewportChanged"
+                                Loaded="ThumbImage_Loaded"
                                 Stretch="UniformToFill"
+                                Tag="{x:Bind}"
                                 Visibility="{x:Bind IsMediaVisibility, Mode=OneWay}" />
                             <TextBlock
                                 Grid.Row="1"
@@ -541,14 +549,22 @@
                                 <Image
                                     Width="24"
                                     Height="24"
-                                    Source="{x:Bind ThumbImg, Mode=OneWay}"
+                                    AutomationProperties.AutomationId="thumb"
+                                    DataContextChanged="ThumbImage_DataContextChanged"
+                                    EffectiveViewportChanged="ThumbImage_EffectiveViewportChanged"
+                                    Loaded="ThumbImage_Loaded"
                                     Stretch="Uniform"
+                                    Tag="{x:Bind}"
                                     Visibility="{x:Bind IsImageVisibility, Mode=OneWay}" />
                                 <Image
                                     Width="24"
                                     Height="24"
-                                    Source="{x:Bind VideoImg, Mode=OneWay}"
+                                    AutomationProperties.AutomationId="video"
+                                    DataContextChanged="ThumbImage_DataContextChanged"
+                                    EffectiveViewportChanged="ThumbImage_EffectiveViewportChanged"
+                                    Loaded="ThumbImage_Loaded"
                                     Stretch="Uniform"
+                                    Tag="{x:Bind}"
                                     Visibility="{x:Bind IsMediaVisibility, Mode=OneWay}" />
                                 <TextBlock VerticalAlignment="Center" Text="{x:Bind Name, Mode=OneWay}" />
                             </StackPanel>

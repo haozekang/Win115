@@ -59,6 +59,30 @@
                     To="0"
                     Duration="0:0:0.2" />
             </animations:ImplicitAnimationSet>
+            <animations:ImplicitAnimationSet x:Key="ShowSubtitleDrawerTransitions">
+                <animations:TranslationAnimation
+                    EasingMode="EaseOut"
+                    From="40,0,0"
+                    To="0,0,0"
+                    Duration="0:0:0.2" />
+                <animations:OpacityAnimation
+                    EasingMode="EaseOut"
+                    From="0"
+                    To="1"
+                    Duration="0:0:0.15" />
+            </animations:ImplicitAnimationSet>
+            <animations:ImplicitAnimationSet x:Key="HideSubtitleDrawerTransitions">
+                <animations:TranslationAnimation
+                    EasingMode="EaseOut"
+                    From="0,0,0"
+                    To="40,0,0"
+                    Duration="0:0:0.15" />
+                <animations:OpacityAnimation
+                    EasingMode="EaseOut"
+                    From="1"
+                    To="0"
+                    Duration="0:0:0.1" />
+            </animations:ImplicitAnimationSet>
         </Grid.Resources>
         <TitleBar
             x:Name="titleBar"
@@ -139,6 +163,41 @@
                     x:Name="videoHitArea"
                     Background="Transparent"
                     DoubleTapped="VideoArea_DoubleTapped" />
+                <Grid
+                    x:Name="subtitleOverlay"
+                    Margin="0"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top"
+                    IsHitTestVisible="False"
+                    Visibility="Collapsed">
+                    <TextBlock
+                        x:Name="subtitleShadowText"
+                        MaxWidth="1000"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Bottom"
+                        AutomationProperties.AccessibilityView="Raw"
+                        FontSize="24"
+                        FontWeight="SemiBold"
+                        Foreground="#99000000"
+                        LineHeight="32"
+                        TextAlignment="Center"
+                        TextWrapping="Wrap">
+                        <TextBlock.RenderTransform>
+                            <TranslateTransform X="1.5" Y="1.5" />
+                        </TextBlock.RenderTransform>
+                    </TextBlock>
+                    <TextBlock
+                        x:Name="subtitleText"
+                        MaxWidth="1000"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Bottom"
+                        FontSize="24"
+                        FontWeight="SemiBold"
+                        Foreground="White"
+                        LineHeight="32"
+                        TextAlignment="Center"
+                        TextWrapping="Wrap" />
+                </Grid>
                 <ProgressRing
                     IsActive="{x:Bind _viewModel.IsMediaLoading, Mode=OneWay}"
                     Visibility="{x:Bind _viewModel.MediaLoadingVisibility, Mode=OneWay}" />
@@ -227,6 +286,7 @@
                                 <AppBarButton.Flyout>
                                     <Flyout
                                         x:Name="volumeFlyout"
+                                        Closed="volumeFlyout_Closed"
                                         Opening="volumeFlyout_Opening"
                                         Placement="Top">
                                         <Flyout.FlyoutPresenterStyle>
@@ -327,6 +387,17 @@
                                 LabelPosition="Collapsed"
                                 ToolTipService.ToolTip="全屏" />
                             <AppBarButton
+                                x:Name="btn_subtitle"
+                                Width="42"
+                                MinWidth="28"
+                                MinHeight="28"
+                                Padding="0,0,0,0"
+                                Click="btn_subtitle_Click"
+                                Icon="ClosedCaption"
+                                IsTabStop="False"
+                                LabelPosition="Collapsed"
+                                ToolTipService.ToolTip="字幕" />
+                            <AppBarButton
                                 Width="42"
                                 MinWidth="28"
                                 MinHeight="28"
@@ -336,6 +407,112 @@
                                 IsTabStop="False"
                                 LabelPosition="Collapsed" />
                         </StackPanel>
+                    </Grid>
+                </Border>
+                <Border
+                    x:Name="subtitleDrawer"
+                    Width="320"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Stretch"
+                    Canvas.ZIndex="6"
+                    animations:Implicit.HideAnimations="{StaticResource HideSubtitleDrawerTransitions}"
+                    animations:Implicit.ShowAnimations="{StaticResource ShowSubtitleDrawerTransitions}"
+                    Background="{ThemeResource AcrylicInAppFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource SurfaceStrokeColorFlyoutBrush}"
+                    BorderThickness="1,0,0,0"
+                    Visibility="Collapsed">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid Padding="16,14,10,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <SymbolIcon
+                                    VerticalAlignment="Center"
+                                    Symbol="ClosedCaption" />
+                                <TextBlock
+                                    VerticalAlignment="Center"
+                                    FontSize="16"
+                                    FontWeight="SemiBold"
+                                    Text="字幕" />
+                                <ProgressRing
+                                    x:Name="subtitleRing"
+                                    Width="16"
+                                    Height="16"
+                                    VerticalAlignment="Center"
+                                    IsActive="False"
+                                    Visibility="Collapsed" />
+                            </StackPanel>
+                            <Button
+                                x:Name="btn_close_subtitles"
+                                Grid.Column="1"
+                                Width="32"
+                                Height="32"
+                                Padding="0"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Click="btn_close_subtitles_Click"
+                                ToolTipService.ToolTip="关闭">
+                                <FontIcon FontSize="12" Glyph="&#xE711;" />
+                            </Button>
+                        </Grid>
+                        <ListView
+                            x:Name="lvSubtitles"
+                            Grid.Row="1"
+                            Padding="8,0,8,8"
+                            SelectionChanged="lvSubtitles_SelectionChanged"
+                            SelectionMode="Single">
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="m:SubtitleOptionModel">
+                                    <Grid Padding="0,7" ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <SymbolIcon
+                                            VerticalAlignment="Center"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Symbol="ClosedCaption" />
+                                        <StackPanel Grid.Column="1" Spacing="2">
+                                            <TextBlock
+                                                FontSize="14"
+                                                Text="{x:Bind Title}"
+                                                TextTrimming="CharacterEllipsis"
+                                                TextWrapping="NoWrap" />
+                                            <TextBlock
+                                                FontSize="12"
+                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                Text="{x:Bind Description}"
+                                                TextTrimming="CharacterEllipsis"
+                                                TextWrapping="NoWrap" />
+                                        </StackPanel>
+                                        <FontIcon
+                                            Grid.Column="2"
+                                            VerticalAlignment="Center"
+                                            FontSize="14"
+                                            Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                            Glyph="&#xE73E;"
+                                            Visibility="{x:Bind IsActiveVisibility, Mode=OneWay}" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                        <TextBlock
+                            x:Name="txtSubtitleHint"
+                            Grid.Row="2"
+                            Margin="16,0,16,16"
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            Text="未检测到可用字幕，视频可能未附带字幕"
+                            TextWrapping="Wrap"
+                            Visibility="Collapsed" />
                     </Grid>
                 </Border>
             </Grid>

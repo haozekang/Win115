@@ -76,15 +76,15 @@ namespace Win115.ViewModels
         /// <summary>
         /// 登出后，清理
         /// </summary>
-        public async void ClearData()
+        public void ClearData()
         {
             try
             {
                 var col = _db.GetCollection<UploadTaskEntity>(CollectionResource.UploadTask);
-                var uploads = _uploadQueue.Reader.ReadAllAsync();
-                await foreach (var up in uploads)
+                // TryRead 避免等待一个永远不会结束的通道
+                while (_uploadQueue.Reader.TryRead(out var up))
                 {
-                    var find = col.Query().Where(x => x.Id == up.TaskId).Single();
+                    var find = col.Query().Where(x => x.Id == up.TaskId).SingleOrDefault();
                     if (find is null)
                     {
                         continue;
@@ -104,7 +104,7 @@ namespace Win115.ViewModels
                 }
                 foreach (var up in UploadItems)
                 {
-                    var find = col.Query().Where(x => x.Id == up.TaskId).Single();
+                    var find = col.Query().Where(x => x.Id == up.TaskId).SingleOrDefault();
                     if (find is null)
                     {
                         continue;
@@ -124,8 +124,91 @@ namespace Win115.ViewModels
                 }
                 UploadItems.Clear();
             }
-            finally
+            catch (Exception ex)
             {
+                _ = LogHelper.Error(ex);
+            }
+        }
+
+        /// <summary>
+        /// 从数据库恢复当前账号的历史上传任务。
+        /// 应用重启后调用，保证上传列表不丢失；已存在于列表中的任务会被跳过，可安全重复调用。
+        /// </summary>
+        public async Task RestorePersistedTasksAsync()
+        {
+            var userId = User.UserId;
+            if (userId.IsBlank())
+            {
+                return;
+            }
+            try
+            {
+                var collection = _db.GetCollection<UploadTaskEntity>(CollectionResource.UploadTask);
+                // 按 Id 倒序取，保证恢复后列表顺序与运行期一致（新任务在最上面）
+                var entities = collection
+                    .Find(x => x.UserId == userId)
+                    .OrderByDescending(x => x.Id)
+                    .ToList();
+                if (entities.Count == 0)
+                {
+                    return;
+                }
+                if (App.DispatcherQueue is null)
+                {
+                    return;
+                }
+                await LogHelper.Trace($"恢复历史上传任务 {entities.Count} 条（用户 {userId}）");
+                await App.DispatcherQueue.EnqueueAsync(() =>
+                {
+                    var existingIds = UploadItems
+                        .Where(item => item.TaskId is > 0)
+                        .Select(item => item.TaskId!.Value)
+                        .ToHashSet();
+                    foreach (var up in entities)
+                    {
+                        if (!existingIds.Add(up.Id))
+                        {
+                            continue;
+                        }
+                        var item = new UploadItemModel
+                        {
+                            TaskId = up.Id,
+                            Name = up.Name,
+                            FileId = up.FileId,
+                            ParentId = up.ParentId,
+                            Progress = up.Progress,
+                            Size = up.Size,
+                            UploadedSize = up.UploadedSize,
+                            ParentTaskId = up.ParentTaskId,
+                            IsFolder = up.IsFolder,
+                            TotalFiles = up.TotalFiles,
+                            State = up.State switch
+                            {
+                                UploadTaskStateEnum.Failed => UploadTaskStateEnum.Failed,
+                                UploadTaskStateEnum.Completed => UploadTaskStateEnum.Completed,
+                                UploadTaskStateEnum.Canceled => UploadTaskStateEnum.Canceled,
+                                _ => UploadTaskStateEnum.Paused
+                            },
+                            UploadId = up.UploadId,
+                            PartETags = string.IsNullOrWhiteSpace(up.PartETagsJson)
+                                ? new Dictionary<int, string>()
+                                : JsonSerializer.Deserialize<Dictionary<int, string>>(up.PartETagsJson) ?? new Dictionary<int, string>(),
+                            FilePath = up.FilePath,
+                            PickCode = up.PickCode,
+                            Bucket = up.Bucket,
+                            Object = up.Object,
+                            Endpoint = up.Endpoint,
+                            Region = up.Region,
+                        };
+                        // 恢复的任务同样需要把状态变化写回数据库，否则重启后会退回旧进度
+                        item.PropertyChanged += (_, _) => PersistTask(item);
+                        UploadItems.Add(item);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                await LogHelper.Error(ex);
             }
         }
 

@@ -52,15 +52,21 @@ namespace Win115.Models
 
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(SpeedText))]
-        public partial long? Speed { get; set; } = 0;
+        public partial long? Speed { get; set; }
 
-        public string? SpeedText => Speed > 0 ? StringHelper.FormatDownloadSpeed(Speed) : "-";
+        /// <summary>
+        /// 下载中的任务始终显示速度（还没采样到数据时显示 0 B/s），只有非下载状态才显示 "-"。
+        /// </summary>
+        public string SpeedText => State == DownloadTaskStateEnum.Downloading
+            ? StringHelper.FormatDownloadSpeed(Math.Max(0, Speed ?? 0))
+            : "-";
 
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(RemainingTimeText))]
         public partial TimeSpan? RemainingTime { get; set; }
 
-        public string RemainingTimeText => RemainingTime is { } remaining && remaining > TimeSpan.Zero
+        public string RemainingTimeText => State == DownloadTaskStateEnum.Downloading &&
+            RemainingTime is { } remaining && remaining > TimeSpan.Zero
             ? $"剩余 {StringHelper.FormatTimeSpan(remaining)}"
             : "-";
 
@@ -83,6 +89,8 @@ namespace Win115.Models
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(StateText))]
         [NotifyPropertyChangedFor(nameof(TaskInfoText))]
+        [NotifyPropertyChangedFor(nameof(SpeedText))]
+        [NotifyPropertyChangedFor(nameof(RemainingTimeText))]
         [NotifyPropertyChangedFor(nameof(ShowPauseButton))]
         [NotifyPropertyChangedFor(nameof(ShowStartButton))]
         [NotifyPropertyChangedFor(nameof(ShowRestartButton))]

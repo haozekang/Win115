@@ -12,7 +12,9 @@ using Microsoft.UI.Xaml.Media;
 using RestSharp;
 using System;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Tanovo.ExtensionMethods;
 using Win115.Dtos;
@@ -31,6 +33,9 @@ namespace Win115.ViewModels
     {
         private LiteDatabase _db;
         private DownloadListViewModel _downloadListViewModel { get; set; }
+        private readonly SemaphoreSlim _historyLock = new(1, 1);
+        // 已经恢复过历史任务的用户，避免重复查询数据库
+        private string _historyLoadedUserId = string.Empty;
         public Frame? _rootFrame { get; set; }
         public Type? _currentPageType { get; set; }
 
@@ -83,7 +88,27 @@ namespace Win115.ViewModels
                         : Visibility.Collapsed;
                 }
             };
+            // 登录状态或用户变化时（自动登录、扫码登录、切换账号），重新载入历史传输记录
+            User.PropertyChanged += User_PropertyChanged;
             _ = AutoLoginAsync();
+        }
+
+        /// <summary>
+        /// 登录成功后载入历史下载、上传记录，保证重启应用后任务列表不丢失
+        /// </summary>
+        private void User_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName is not (nameof(UserInfoModel.IsLogin) or nameof(UserInfoModel.UserId)))
+            {
+                return;
+            }
+            if (User.IsLogin != true || User.UserId.IsBlank())
+            {
+                // 登出或用户信息被清空，允许下次登录时重新恢复
+                _historyLoadedUserId = string.Empty;
+                return;
+            }
+            _ = LoadHistory();
         }
 
         private async Task AutoLoginAsync()
@@ -161,10 +186,10 @@ namespace Win115.ViewModels
                 um.VipExpire = userInfo.Data.VipInfo?.Expire > 0 ? DateTimeOffset.FromUnixTimeSeconds(userInfo.Data.VipInfo.Expire.Value).AddHours(8).DateTime : null;
 
                 var vm = App.Resolve<MyFilesViewModel>();
-                Task.WaitAll(App.ShowMessageBar($"用户【{um.UserName}】登录成功，欢迎您使用！", "信息", severity: InfoBarSeverity.Success, autoClose: TimeSpan.FromSeconds(3)),
-                    App.SetFace(um.FaceS),
-                    vm.RefreshFilesCommand.ExecuteAsync(null), 
-                    LoadHistory());
+                await App.ShowMessageBar($"用户【{um.UserName}】登录成功，欢迎您使用！", "信息", severity: InfoBarSeverity.Success, autoClose: TimeSpan.FromSeconds(3));
+                await App.SetFace(um.FaceS);
+                await vm.RefreshFilesCommand.ExecuteAsync(null);
+                await LoadHistory();
             }
             catch (Exception ex)
             {
@@ -175,80 +200,43 @@ namespace Win115.ViewModels
         [RelayCommand]
         public async Task LoadHistory()
         {
-            if (User.IsLogin != true)
+            if (User.IsLogin != true || User.UserId.IsBlank())
             {
                 return;
             }
-            var _db = App.Resolve<LiteDatabase>();
-            if (_db.CollectionExists(CollectionResource.System) != true)
+            await _historyLock.WaitAsync();
+            try
             {
-                return;
-            }
-            // 载入历史下载记录
-            var downloadTaskCol = _db.GetCollection<DownloadTaskEntity>(CollectionResource.DownloadTask);
-            var downs = downloadTaskCol.Find(x => x.UserId == User.UserId);
-            var downloadListViewModel = App.Resolve<DownloadListViewModel>();
-            foreach (var down in downs)
-            {
-                downloadListViewModel.DownloadItems.Add(new DownloadItemModel
+                // 双重检查：等待锁期间用户可能已登出或已切换账号
+                var userId = User.UserId;
+                if (User.IsLogin != true || userId.IsBlank())
                 {
-                    TaskId = down.Id,
-                    Name = down.Name,
-                    Progress = down.Progress,
-                    Size = down.Size,
-                    ParentTaskId = down.ParentTaskId,
-                    IsFolder = down.IsFolder,
-                    TotalFiles = down.TotalFiles,
-                    State = down.State switch
-                    {
-                        DownloadTaskStateEnum.Failed => DownloadTaskStateEnum.Failed,
-                        DownloadTaskStateEnum.Completed => DownloadTaskStateEnum.Completed,
-                        DownloadTaskStateEnum.Canceled => DownloadTaskStateEnum.Canceled,
-                        _ => DownloadTaskStateEnum.Paused
-                    },
-                    SavePath = down.SavePath,
-                    PickCode = down.PickCode,
-                    Url = down.Url,
-                    SourceFolderId = down.SourceFolderId
-                });
-            }
+                    return;
+                }
+                if (string.Equals(_historyLoadedUserId, userId, StringComparison.Ordinal))
+                {
+                    return;
+                }
 
-            // 载入历史上传记录
-            var uploadTaskCol = _db.GetCollection<UploadTaskEntity>(CollectionResource.UploadTask);
-            var ups = uploadTaskCol.Find(x => x.UserId == User.UserId);
-            var uploadListViewModel = App.Resolve<UploadListViewModel>();
-            foreach (var up in ups)
-            {
-                uploadListViewModel.UploadItems.Add(new UploadItemModel
+                // 载入历史下载记录
+                await _downloadListViewModel.RestorePersistedTasksAsync();
+
+                // 载入历史上传记录
+                await App.Resolve<UploadListViewModel>().RestorePersistedTasksAsync();
+
+                // 恢复过程中可能已登出/切换账号，只在仍是同一账号时记录
+                if (User.IsLogin == true && string.Equals(User.UserId, userId, StringComparison.Ordinal))
                 {
-                    TaskId = up.Id,
-                    Name = up.Name,
-                    FileId = up.FileId,
-                    ParentId = up.ParentId,
-                    Progress = up.Progress,
-                    Size = up.Size,
-                    UploadedSize = up.UploadedSize,
-                    ParentTaskId = up.ParentTaskId,
-                    IsFolder = up.IsFolder,
-                    TotalFiles = up.TotalFiles,
-                    State = up.State switch
-                    {
-                        UploadTaskStateEnum.Failed => UploadTaskStateEnum.Failed,
-                        UploadTaskStateEnum.Completed => UploadTaskStateEnum.Completed,
-                        UploadTaskStateEnum.Canceled => UploadTaskStateEnum.Canceled,
-                        _ => UploadTaskStateEnum.Paused
-                    },
-                    UploadId = up.UploadId,
-                    PartETags = string.IsNullOrWhiteSpace(up.PartETagsJson)
-                        ? new System.Collections.Generic.Dictionary<int, string>()
-                        : JsonSerializer.Deserialize<System.Collections.Generic.Dictionary<int, string>>(up.PartETagsJson) ?? new System.Collections.Generic.Dictionary<int, string>(),
-                    FilePath = up.FilePath,
-                    PickCode = up.PickCode,
-                    Bucket = up.Bucket,
-                    Object = up.Object,
-                    Endpoint = up.Endpoint,
-                    Region = up.Region,
-                });
+                    _historyLoadedUserId = userId;
+                }
+            }
+            catch (Exception ex)
+            {
+                await LogHelper.Error(ex);
+            }
+            finally
+            {
+                _historyLock.Release();
             }
         }
 

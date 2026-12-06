@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -16,15 +17,22 @@ using Win115.Models;
 
 namespace Win115.Services
 {
+    /// <summary>
+    /// 迅雷式 HTTP 分段下载引擎：探测远端文件 → 预分配文件 → 多连接并行 Range 下载 →
+    /// 分片级重试与续传，并以固定 1 秒节奏上报平滑后的下载速度。
+    /// </summary>
     public sealed class DownloadEngine
     {
         private const int MaxRetryCount = 4;
         private const int BufferSize = 128 * 1024;
         private const long MinimumSegmentSize = 4L * 1024 * 1024;
-        private static readonly TimeSpan RequestTimeout = TimeSpan.FromMinutes(2);
+
+        private static readonly TimeSpan HeaderTimeout = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan IdleReadTimeout = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan ProgressInterval = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan SpeedWindow = TimeSpan.FromSeconds(4);
 
         private readonly HttpClient _httpClient;
-        private readonly SemaphoreSlim _connectionLimiter = new(8, 8);
         private readonly SystemInfoModel _system;
         private readonly object _throttleLock = new();
         private long _nextWriteTimestamp;
@@ -64,11 +72,19 @@ namespace Win115.Services
                 throw new ArgumentOutOfRangeException(nameof(expectedSize));
             }
 
-            var supportsRanges = await SupportsRangesAsync(uri, cancellationToken);
+            var remote = await ProbeAsync(uri, expectedSize, cancellationToken);
+            var totalBytes = remote.TotalBytes > 0 ? remote.TotalBytes : expectedSize;
+            var sizeMatches = totalBytes == expectedSize;
+            var completedPrefix = sizeMatches ? Math.Clamp(legacyDownloadedSize, 0, totalBytes) : 0;
             var segmentCount = Math.Clamp(_system.DownloadSegmentCount, 1, DownloadSettings.MaxSegmentCount);
-            var segments = CreateSegments(expectedSize, legacyDownloadedSize, persistedSegments, supportsRanges, segmentCount);
-            Directory.CreateDirectory(Path.GetDirectoryName(savePath)!);
+            var segments = CreateSegments(
+                totalBytes,
+                completedPrefix,
+                sizeMatches ? persistedSegments : null,
+                remote.SupportsRanges,
+                segmentCount);
 
+            Directory.CreateDirectory(Path.GetDirectoryName(savePath)!);
             await using var output = new FileStream(
                 savePath,
                 FileMode.OpenOrCreate,
@@ -76,28 +92,18 @@ namespace Win115.Services
                 FileShare.Read,
                 bufferSize: 1,
                 FileOptions.Asynchronous | FileOptions.RandomAccess);
-            output.SetLength(expectedSize);
-
-            using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            using var reportLock = new SemaphoreSlim(1, 1);
-            async Task ReportSnapshotAsync(long bytesPerSecond)
+            if (output.Length != totalBytes)
             {
-                await reportLock.WaitAsync();
-                try
-                {
-                    await reportProgressAsync(new DownloadProgress(
-                        segments.Sum(segment => segment.Downloaded),
-                        expectedSize,
-                        bytesPerSecond,
-                        CloneSegments(segments)));
-                }
-                finally
-                {
-                    reportLock.Release();
-                }
+                output.SetLength(totalBytes);
             }
 
-            var progressTask = ReportProgressAsync(segments, expectedSize, shouldContinue, ReportSnapshotAsync, linkedCancellation.Token);
+            using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var progressTask = ReportProgressAsync(
+                segments,
+                totalBytes,
+                shouldContinue,
+                reportProgressAsync,
+                linkedCancellation.Token);
             try
             {
                 var downloads = segments
@@ -107,7 +113,6 @@ namespace Win115.Services
                         output.SafeFileHandle,
                         segment,
                         shouldContinue,
-                        () => ReportSnapshotAsync(0),
                         linkedCancellation.Token));
                 await Task.WhenAll(downloads);
             }
@@ -123,47 +128,78 @@ namespace Win115.Services
                 }
             }
 
+            var keepDownloading = shouldContinue();
             foreach (var segment in segments.Where(segment =>
-                segment.State == DownloadSegmentStateEnum.Downloading ||
-                segment.State == DownloadSegmentStateEnum.Pending))
+                segment.State is DownloadSegmentStateEnum.Downloading or DownloadSegmentStateEnum.Pending))
             {
-                segment.State = shouldContinue()
+                segment.State = keepDownloading
                     ? DownloadSegmentStateEnum.Completed
                     : DownloadSegmentStateEnum.Paused;
             }
 
             var downloaded = segments.Sum(segment => segment.Downloaded);
-            await ReportSnapshotAsync(0);
-            return new DownloadResult(downloaded == expectedSize, downloaded, CloneSegments(segments));
+            var isCompleted = segments.All(segment => segment.Downloaded == segment.End - segment.Start + 1);
+            try
+            {
+                // 收尾快照只更新进度与分片状态，速度归零由界面按任务状态展示。
+                await reportProgressAsync(new DownloadProgress(
+                    downloaded,
+                    totalBytes,
+                    0,
+                    CloneSegments(segments)));
+            }
+            catch
+            {
+                // 应用退出时界面可能已销毁，收尾上报失败不应影响下载结果。
+            }
+
+            return new DownloadResult(isCompleted, downloaded, totalBytes, CloneSegments(segments));
         }
 
-        private async Task<bool> SupportsRangesAsync(Uri uri, CancellationToken cancellationToken)
+        private sealed record RemoteFileInfo(long TotalBytes, bool SupportsRanges);
+
+        /// <summary>
+        /// 用 Range: bytes=0-0 探测：206 表示支持分段，Content-Range 里的 Length 是真实文件大小；
+        /// 200 表示服务端忽略 Range，只能单连接下载。
+        /// </summary>
+        private async Task<RemoteFileInfo> ProbeAsync(Uri uri, long expectedSize, CancellationToken cancellationToken)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             request.Headers.Range = new RangeHeaderValue(0, 0);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(RequestTimeout);
-            await _connectionLimiter.WaitAsync(timeout.Token);
-            try
+            timeout.CancelAfter(HeaderTimeout);
+
+            using var response = await _httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                timeout.Token);
+
+            if (response.StatusCode == HttpStatusCode.PartialContent)
             {
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-                if (response.StatusCode != HttpStatusCode.PartialContent)
+                var contentRange = response.Content.Headers.ContentRange;
+                if (contentRange?.From is not null && contentRange.From != 0)
                 {
-                    return false;
+                    return new RemoteFileInfo(expectedSize, false);
                 }
 
-                var contentRange = response.Content.Headers.ContentRange;
-                return contentRange?.From is null || contentRange.From == 0;
+                var total = contentRange?.Length ?? expectedSize;
+                return new RemoteFileInfo(total > 0 ? total : expectedSize, total > 0);
             }
-            finally
+
+            if (response.StatusCode == HttpStatusCode.OK)
             {
-                _connectionLimiter.Release();
+                var length = response.Content.Headers.ContentLength ?? expectedSize;
+                return new RemoteFileInfo(length > 0 ? length : expectedSize, false);
             }
+
+            // 403 等错误交给上层刷新下载地址：EnsureSuccessStatusCode 会把状态码带进 HttpRequestException。
+            response.EnsureSuccessStatusCode();
+            return new RemoteFileInfo(expectedSize, false);
         }
 
         private static List<DownloadSegmentEntity> CreateSegments(
             long fileSize,
-            long legacyDownloadedSize,
+            long completedPrefix,
             IReadOnlyCollection<DownloadSegmentEntity>? persistedSegments,
             bool supportsRanges,
             int configuredSegmentCount)
@@ -171,8 +207,8 @@ namespace Win115.Services
             if (supportsRanges && HasValidSegments(persistedSegments, fileSize))
             {
                 return persistedSegments!
-                    .Select(CloneSegment)
                     .OrderBy(segment => segment.Start)
+                    .Select(CloneSegment)
                     .Select((segment, index) =>
                     {
                         segment.Index = index;
@@ -184,31 +220,72 @@ namespace Win115.Services
                     .ToList();
             }
 
-            var completedPrefix = supportsRanges ? Math.Clamp(legacyDownloadedSize, 0, fileSize) : 0;
-            if (!supportsRanges || fileSize - completedPrefix < MinimumSegmentSize)
+            if (completedPrefix >= fileSize)
             {
-                return new List<DownloadSegmentEntity>
-                {
-                    new() { Index = 0, Start = 0, End = fileSize - 1, Downloaded = completedPrefix }
-                };
+                return
+                [
+                    new DownloadSegmentEntity
+                    {
+                        Index = 0,
+                        Start = 0,
+                        End = fileSize - 1,
+                        Downloaded = fileSize,
+                        State = DownloadSegmentStateEnum.Completed
+                    }
+                ];
+            }
+
+            if (!supportsRanges)
+            {
+                return
+                [
+                    new DownloadSegmentEntity { Index = 0, Start = 0, End = fileSize - 1 }
+                ];
             }
 
             var remaining = fileSize - completedPrefix;
-            var segmentCount = (int)Math.Min(configuredSegmentCount, Math.Max(1, remaining / MinimumSegmentSize));
-            var result = new List<DownloadSegmentEntity>(segmentCount + (completedPrefix > 0 ? 1 : 0));
-            if (completedPrefix > 0)
+            if (remaining < MinimumSegmentSize)
             {
-                result.Add(new DownloadSegmentEntity { Index = 0, Start = 0, End = completedPrefix - 1, Downloaded = completedPrefix });
+                return
+                [
+                    new DownloadSegmentEntity
+                    {
+                        Index = 0,
+                        Start = 0,
+                        End = fileSize - 1,
+                        Downloaded = completedPrefix
+                    }
+                ];
             }
 
-            var segmentSize = remaining / segmentCount;
-            var offset = completedPrefix;
-            for (var index = 0; index < segmentCount; index++)
+            var count = (int)Math.Min(configuredSegmentCount, Math.Max(1, remaining / MinimumSegmentSize));
+            var result = new List<DownloadSegmentEntity>(count + (completedPrefix > 0 ? 1 : 0));
+            if (completedPrefix > 0)
             {
-                var end = index == segmentCount - 1 ? fileSize - 1 : offset + segmentSize - 1;
-                result.Add(new DownloadSegmentEntity { Index = result.Count, Start = offset, End = end });
+                result.Add(new DownloadSegmentEntity
+                {
+                    Index = 0,
+                    Start = 0,
+                    End = completedPrefix - 1,
+                    Downloaded = completedPrefix,
+                    State = DownloadSegmentStateEnum.Completed
+                });
+            }
+
+            var segmentSize = remaining / count;
+            var offset = completedPrefix;
+            for (var index = 0; index < count; index++)
+            {
+                var end = index == count - 1 ? fileSize - 1 : offset + segmentSize - 1;
+                result.Add(new DownloadSegmentEntity
+                {
+                    Index = result.Count,
+                    Start = offset,
+                    End = end
+                });
                 offset = end + 1;
             }
+
             return result;
         }
 
@@ -244,31 +321,32 @@ namespace Win115.Services
             SafeFileHandle fileHandle,
             DownloadSegmentEntity segment,
             Func<bool> shouldContinue,
-            Func<Task> reportStateAsync,
             CancellationToken cancellationToken)
         {
             segment.State = DownloadSegmentStateEnum.Downloading;
-            await reportStateAsync();
             for (var attempt = 0; ; attempt++)
             {
                 if (!shouldContinue())
                 {
                     segment.State = DownloadSegmentStateEnum.Paused;
-                    await reportStateAsync();
                     return;
                 }
 
                 try
                 {
                     await DownloadSegmentAsync(uri, fileHandle, segment, shouldContinue, cancellationToken);
-                    segment.State = segment.Downloaded == segment.End - segment.Start + 1
+                    segment.State = shouldContinue()
                         ? DownloadSegmentStateEnum.Completed
                         : DownloadSegmentStateEnum.Paused;
-                    await reportStateAsync();
                     return;
                 }
-                catch (Exception ex) when (IsRetryable(ex) && attempt < MaxRetryCount && shouldContinue())
+                catch (Exception ex) when (
+                    IsRetryable(ex) &&
+                    !cancellationToken.IsCancellationRequested &&
+                    shouldContinue() &&
+                    attempt < MaxRetryCount)
                 {
+                    // 指数退避 + 按分片错峰，避免所有连接同时重试打爆源站。
                     var jitterMilliseconds = segment.Index * 150;
                     await Task.Delay(
                         TimeSpan.FromMilliseconds(1000 * Math.Pow(2, attempt) + jitterMilliseconds),
@@ -279,7 +357,6 @@ namespace Win115.Services
                     segment.State = shouldContinue()
                         ? DownloadSegmentStateEnum.Failed
                         : DownloadSegmentStateEnum.Paused;
-                    await reportStateAsync();
                     throw;
                 }
             }
@@ -300,60 +377,77 @@ namespace Win115.Services
 
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             request.Headers.Range = new RangeHeaderValue(requestStart, segment.End);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(RequestTimeout);
-            await _connectionLimiter.WaitAsync(timeout.Token);
+            using var headerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            headerTimeout.CancelAfter(HeaderTimeout);
+
+            using var response = await _httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                headerTimeout.Token);
+            var contentRange = response.Content.Headers.ContentRange;
+            var isRequestedRange = response.StatusCode == HttpStatusCode.PartialContent &&
+                (contentRange?.From is null || contentRange.From == requestStart);
+            var isCompleteResponse = response.StatusCode == HttpStatusCode.OK && requestStart == 0 && segment.Start == 0;
+            if (!isRequestedRange && !isCompleteResponse)
+            {
+                var rawContentRange = response.Content.Headers.TryGetValues("Content-Range", out var values)
+                    ? string.Join(",", values)
+                    : "<缺失>";
+                throw new HttpRequestException(
+                    $"服务器未返回请求的字节范围：请求 bytes={requestStart}-{segment.End}，" +
+                    $"HTTP {(int)response.StatusCode}，Content-Range={rawContentRange}。",
+                    null,
+                    response.StatusCode);
+            }
+
+            await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
+            using var idleTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            idleTimeout.CancelAfter(IdleReadTimeout);
+
+            var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
             try
             {
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-                var contentRange = response.Content.Headers.ContentRange;
-                var isRequestedRange = response.StatusCode == HttpStatusCode.PartialContent &&
-                    (contentRange?.From is null || contentRange.From == requestStart);
-                var isCompleteResponse = response.StatusCode == HttpStatusCode.OK && requestStart == 0 && segment.Start == 0;
-                if (!isRequestedRange && !isCompleteResponse)
+                while (shouldContinue())
                 {
-                    var rawContentRange = response.Content.Headers.TryGetValues("Content-Range", out var values)
-                        ? string.Join(",", values)
-                        : "<缺失>";
-                    throw new HttpRequestException(
-                        $"服务器未返回请求的字节范围：请求 bytes={requestStart}-{segment.End}，" +
-                        $"HTTP {(int)response.StatusCode}，Content-Range={rawContentRange}。",
-                        null,
-                        response.StatusCode);
-                }
-
-                await using var input = await response.Content.ReadAsStreamAsync(timeout.Token);
-                var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
-                try
-                {
-                    while (shouldContinue())
+                    var downloaded = segment.Downloaded;
+                    var remaining = segment.End - segment.Start + 1 - downloaded;
+                    if (remaining <= 0)
                     {
-                        var downloaded = segment.Downloaded;
-                        var remaining = segment.End - segment.Start + 1 - downloaded;
-                        if (remaining <= 0)
-                        {
-                            return;
-                        }
-
-                        var bytesRead = await input.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), timeout.Token);
-                        if (bytesRead == 0)
-                        {
-                            throw new EndOfStreamException("下载响应在分片完成前结束。");
-                        }
-
-                        await ThrottleAsync(bytesRead, timeout.Token);
-                        await RandomAccess.WriteAsync(fileHandle, buffer.AsMemory(0, bytesRead), segment.Start + downloaded, timeout.Token);
-                        segment.Downloaded += bytesRead;
+                        return;
                     }
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(buffer);
+
+                    int bytesRead;
+                    try
+                    {
+                        bytesRead = await input.ReadAsync(
+                            buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)),
+                            idleTimeout.Token);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        throw new IOException($"下载连接超过 {IdleReadTimeout.TotalSeconds:F0} 秒没有收到数据。");
+                    }
+
+                    if (bytesRead == 0)
+                    {
+                        throw new EndOfStreamException("下载响应在分片完成前结束。");
+                    }
+
+                    await ThrottleAsync(bytesRead, cancellationToken);
+                    // 限速等待是主动行为，不应计入“连接无数据”的超时。
+                    idleTimeout.CancelAfter(IdleReadTimeout);
+                    await RandomAccess.WriteAsync(
+                        fileHandle,
+                        buffer.AsMemory(0, bytesRead),
+                        segment.Start + downloaded,
+                        cancellationToken);
+                    segment.Downloaded = downloaded + bytesRead;
+                    idleTimeout.CancelAfter(IdleReadTimeout);
                 }
             }
             finally
             {
-                _connectionLimiter.Release();
+                ArrayPool<byte>.Shared.Return(buffer);
             }
         }
 
@@ -372,7 +466,7 @@ namespace Win115.Services
             long delayTicks;
             lock (_throttleLock)
             {
-                var now = System.Diagnostics.Stopwatch.GetTimestamp();
+                var now = Stopwatch.GetTimestamp();
                 if (_throttleBytesPerSecond != bytesPerSecond)
                 {
                     _throttleBytesPerSecond = bytesPerSecond;
@@ -381,14 +475,13 @@ namespace Win115.Services
                 var start = Math.Max(now, _nextWriteTimestamp);
                 delayTicks = start - now;
                 var durationTicks = (long)Math.Ceiling(
-                    bytes * (double)System.Diagnostics.Stopwatch.Frequency / bytesPerSecond);
+                    bytes * (double)Stopwatch.Frequency / bytesPerSecond);
                 _nextWriteTimestamp = start + durationTicks;
             }
 
             if (delayTicks > 0)
             {
-                var delay = TimeSpan.FromSeconds(
-                    delayTicks / (double)System.Diagnostics.Stopwatch.Frequency);
+                var delay = TimeSpan.FromSeconds(delayTicks / (double)Stopwatch.Frequency);
                 await Task.Delay(delay, cancellationToken);
             }
         }
@@ -397,25 +490,25 @@ namespace Win115.Services
             IReadOnlyCollection<DownloadSegmentEntity> segments,
             long totalBytes,
             Func<bool> shouldContinue,
-            Func<long, Task> reportProgressAsync,
+            Func<DownloadProgress, Task> reportProgressAsync,
             CancellationToken cancellationToken)
         {
-            var previousBytes = segments.Sum(segment => segment.Downloaded);
-            var previousTime = DateTime.UtcNow;
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
+            var meter = new SpeedMeter(segments.Sum(segment => segment.Downloaded));
+            using var timer = new PeriodicTimer(ProgressInterval);
             while (shouldContinue() && await timer.WaitForNextTickAsync(cancellationToken))
             {
                 var currentBytes = segments.Sum(segment => segment.Downloaded);
-                var now = DateTime.UtcNow;
-                var seconds = Math.Max(0.001, (now - previousTime).TotalSeconds);
-                var speed = (long)Math.Max(0, (currentBytes - previousBytes) / seconds);
-                await reportProgressAsync(speed);
-                previousBytes = currentBytes;
-                previousTime = now;
+                var speed = meter.Sample(currentBytes);
+                await reportProgressAsync(new DownloadProgress(
+                    currentBytes,
+                    totalBytes,
+                    speed,
+                    CloneSegments(segments)));
             }
         }
 
-        private static bool IsRetryable(Exception exception) => exception is HttpRequestException or IOException or TaskCanceledException;
+        private static bool IsRetryable(Exception exception) =>
+            exception is HttpRequestException or IOException or TaskCanceledException;
 
         private static List<DownloadSegmentEntity> CloneSegments(IEnumerable<DownloadSegmentEntity> segments) =>
             segments.Select(CloneSegment).ToList();
@@ -428,8 +521,48 @@ namespace Win115.Services
             State = segment.State,
             Downloaded = segment.Downloaded
         };
+
+        /// <summary>
+        /// 按时间窗口计算速度并做指数平滑，避免单次采样抖动让界面数字乱跳。
+        /// </summary>
+        private sealed class SpeedMeter
+        {
+            private readonly List<(double Seconds, long Bytes)> _samples = new();
+            private long _smoothedBytesPerSecond;
+
+            public SpeedMeter(long initialBytes)
+            {
+                _samples.Add((Now(), initialBytes));
+            }
+
+            public long Sample(long bytes)
+            {
+                var now = Now();
+                _samples.Add((now, bytes));
+
+                while (_samples.Count > 2 && now - _samples[0].Seconds > SpeedWindow.TotalSeconds)
+                {
+                    _samples.RemoveAt(0);
+                }
+
+                var first = _samples[0];
+                var seconds = now - first.Seconds;
+                if (seconds < 0.5)
+                {
+                    return _smoothedBytesPerSecond;
+                }
+
+                var rawSpeed = Math.Max(0, (bytes - first.Bytes) / seconds);
+                _smoothedBytesPerSecond = _smoothedBytesPerSecond <= 0
+                    ? (long)rawSpeed
+                    : (long)((_smoothedBytesPerSecond * 0.55) + (rawSpeed * 0.45));
+                return _smoothedBytesPerSecond;
+            }
+
+            private static double Now() => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+        }
     }
 
     public sealed record DownloadProgress(long DownloadedBytes, long TotalBytes, long BytesPerSecond, List<DownloadSegmentEntity> Segments);
-    public sealed record DownloadResult(bool IsCompleted, long DownloadedBytes, List<DownloadSegmentEntity> Segments);
+    public sealed record DownloadResult(bool IsCompleted, long DownloadedBytes, long TotalBytes, List<DownloadSegmentEntity> Segments);
 }

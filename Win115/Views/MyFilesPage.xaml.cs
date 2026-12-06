@@ -1,8 +1,10 @@
 using Autofac;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using System;
 using System.Collections.Generic;
@@ -30,9 +32,25 @@ namespace Win115.Views
         private MyFilesViewModel? viewModel;
         private UserInfoModel? _user;
 
+        /// <summary>
+        /// 已挂过 ViewChanged 的滚动容器，避免重复订阅
+        /// </summary>
+        private readonly HashSet<ScrollViewer> _hookedScrollViewers = new();
+
+        private DateTime _lastVisibleImageCheck;
+
+        private static readonly TimeSpan VisibleImageCheckInterval = TimeSpan.FromMilliseconds(120);
+
         public MyFilesPage()
         {
             InitializeComponent();
+            Loaded += MyFilesPage_Loaded;
+        }
+
+        private void MyFilesPage_Loaded(object sender, RoutedEventArgs e)
+        {
+            HookFilesScrollViewer(iv);
+            HookFilesScrollViewer(lv);
         }
 
         protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -610,6 +628,154 @@ namespace Win115.Views
             {
                 await viewModel.UploadLocalItems(filePaths, folderPaths);
             }
+        }
+
+        /// <summary>
+        /// 缩略图/视频封面：容器被实现（或复用）时检查是否在可视区，只有进入可视区才加载网络图片；
+        /// 图标（FontIcon）不参与这里
+        /// </summary>
+        private void ThumbImage_Loaded(object sender, RoutedEventArgs e)
+        {
+            ScheduleImageLoad(sender as FrameworkElement);
+        }
+
+        private void ThumbImage_DataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+        {
+            LoadImageIfVisible(sender);
+        }
+
+        private void ThumbImage_EffectiveViewportChanged(FrameworkElement sender, EffectiveViewportChangedEventArgs args)
+        {
+            LoadImageIfVisible(sender);
+        }
+
+        private static void ScheduleImageLoad(FrameworkElement? element)
+        {
+            if (element is null)
+            {
+                return;
+            }
+            // Loaded 时布局可能还没完成，延后一轮再判断可视区
+            App.DispatcherQueue?.TryEnqueue(() => LoadImageIfVisible(element));
+        }
+
+        /// <summary>
+        /// 只有缩略图/视频封面与所在滚动视口相交时才设置网络图片源；图标（FontIcon）不参与这里
+        /// </summary>
+        private static void LoadImageIfVisible(FrameworkElement element)
+        {
+            if (element is not Image image || element.Visibility != Visibility.Visible)
+            {
+                return;
+            }
+            // XAML 里用 AutomationId 区分图片缩略图和视频封面
+            bool isVideo = AutomationProperties.GetAutomationId(element) == "video";
+            if ((element.DataContext as MyFileItemModel ?? image.Tag as MyFileItemModel) is not { } item)
+            {
+                return;
+            }
+            var source = isVideo ? item.VideoImg : item.ThumbImg;
+            if (source is null || ReferenceEquals(image.Source, source))
+            {
+                return;
+            }
+            if (!IsInScrollViewport(image))
+            {
+                return;
+            }
+            image.Source = source;
+        }
+
+        /// <summary>
+        /// 判断元素是否与所在 ScrollViewer 的视口相交；找不到 ScrollViewer 时按可见处理，避免一直空白
+        /// </summary>
+        private static bool IsInScrollViewport(FrameworkElement element)
+        {
+            var scrollViewer = FindParentScrollViewer(element);
+            if (scrollViewer is null)
+            {
+                return true;
+            }
+            var origin = element.TransformToVisual(scrollViewer).TransformPoint(new Windows.Foundation.Point(0, 0));
+            double width = element.ActualWidth;
+            double height = element.ActualHeight;
+            return origin.X + width > 0
+                && origin.X < scrollViewer.ViewportWidth
+                && origin.Y + height > 0
+                && origin.Y < scrollViewer.ViewportHeight;
+        }
+
+        private static ScrollViewer? FindParentScrollViewer(DependencyObject? element)
+        {
+            while (element is not null)
+            {
+                if (element is ScrollViewer scrollViewer)
+                {
+                    return scrollViewer;
+                }
+                element = VisualTreeHelper.GetParent(element);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// 滚动时统一补检查一次：布局延迟会让一部分可见缩略图在 Loaded/EffectiveViewportChanged 时被判定为不可见，
+        /// 这里在滚动过程中按实际位置把它们补上，避免可见区域一直空白
+        /// </summary>
+        private void FilesScrollViewer_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+        {
+            var now = DateTime.UtcNow;
+            if (now - _lastVisibleImageCheck < VisibleImageCheckInterval)
+            {
+                return;
+            }
+            _lastVisibleImageCheck = now;
+            LoadVisibleImages(iv);
+            LoadVisibleImages(lv);
+        }
+
+        private static void LoadVisibleImages(DependencyObject root)
+        {
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is Image image)
+                {
+                    LoadImageIfVisible(image);
+                    continue;
+                }
+                LoadVisibleImages(child);
+            }
+        }
+
+        private void HookFilesScrollViewer(DependencyObject root)
+        {
+            var scrollViewer = FindDescendantScrollViewer(root);
+            if (scrollViewer is null || !_hookedScrollViewers.Add(scrollViewer))
+            {
+                return;
+            }
+            scrollViewer.ViewChanged += FilesScrollViewer_ViewChanged;
+        }
+
+        private static ScrollViewer? FindDescendantScrollViewer(DependencyObject root)
+        {
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is ScrollViewer scrollViewer)
+                {
+                    return scrollViewer;
+                }
+                var found = FindDescendantScrollViewer(child);
+                if (found is not null)
+                {
+                    return found;
+                }
+            }
+            return null;
         }
 
     }

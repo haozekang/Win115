@@ -30,5 +30,11 @@ namespace Win115.Models
 
         [ObservableProperty]
         public partial bool CloseToTray { get; set; } = WindowSettings.DefaultCloseToTray;
+
+        /// <summary>
+        /// 视频播放音量（百分比 0-100），作为应用级设置在所有视频间共用
+        /// </summary>
+        [ObservableProperty]
+        public partial int VideoVolume { get; set; } = VideoSettings.DefaultVolumePercent;
     }
 }

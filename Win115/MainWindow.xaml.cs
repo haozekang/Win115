@@ -287,6 +287,10 @@ namespace Win115
                 col,
                 WindowSettings.CloseToTrayKey,
                 WindowSettings.DefaultCloseToTray);
+            var videoVolume = ReadIntSetting(
+                col,
+                VideoSettings.VolumeKey,
+                VideoSettings.DefaultVolumePercent);
             await DispatcherQueue.EnqueueAsync(() =>
             {
                 _system.ApiRateLimit = Math.Clamp(apiRateLimit, 0, ApiSettings.MaxRateLimit);
@@ -299,6 +303,10 @@ namespace Win115
                     1,
                     UploadSettings.MaxConcurrentTasks);
                 _system.CloseToTray = closeToTray;
+                _system.VideoVolume = Math.Clamp(
+                    videoVolume,
+                    VideoSettings.MinVolumePercent,
+                    VideoSettings.MaxVolumePercent);
             });
         }
 

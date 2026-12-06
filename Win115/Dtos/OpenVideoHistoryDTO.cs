@@ -1,3 +1,4 @@
+using System;
 using System.Text.Json.Serialization;
 
 namespace Win115.Dtos
@@ -35,9 +36,10 @@ namespace Win115.Dtos
         public string? PickCode { get; set; }
 
         /// <summary>
-        /// 记录的已播放时长
+        /// 记录的已播放时长，单位为秒
         /// </summary>
         [JsonPropertyName("time")]
-        public string? Time { get; set; }
+        [JsonConverter(typeof(VideoProgressSecondsConverter))]
+        public long? Time { get; set; }
     }
 }

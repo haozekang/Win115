@@ -22,7 +22,19 @@ namespace Win115.Models
         [NotifyPropertyChangedFor(nameof(ThumbImg))]
         public partial string? ThumbUrl { get; set; } = string.Empty;
 
-        public ImageSource? ThumbImg => string.IsNullOrEmpty(ThumbUrl) ? null : new BitmapImage(new Uri(ThumbUrl, UriKind.RelativeOrAbsolute));
+        private ImageSource? _thumbImg;
+
+        /// <summary>
+        /// 缩略图图片；同一地址只创建一次 BitmapImage，避免每次读取属性都重新发起网络请求
+        /// </summary>
+        public ImageSource? ThumbImg => _thumbImg ??= string.IsNullOrEmpty(ThumbUrl)
+            ? null
+            : new BitmapImage(new Uri(ThumbUrl, UriKind.RelativeOrAbsolute));
+
+        partial void OnThumbUrlChanged(string? value)
+        {
+            _thumbImg = null;
+        }
 
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(OriginalImg))]
@@ -34,7 +46,19 @@ namespace Win115.Models
         [NotifyPropertyChangedFor(nameof(VideoImg))]
         public partial string? VideoUrl { get; set; } = string.Empty;
 
-        public ImageSource? VideoImg => string.IsNullOrEmpty(VideoUrl) ? null : new BitmapImage(new Uri(VideoUrl, UriKind.RelativeOrAbsolute));
+        private ImageSource? _videoImg;
+
+        /// <summary>
+        /// 视频封面；同一地址只创建一次 BitmapImage，避免每次读取属性都重新发起网络请求
+        /// </summary>
+        public ImageSource? VideoImg => _videoImg ??= string.IsNullOrEmpty(VideoUrl)
+            ? null
+            : new BitmapImage(new Uri(VideoUrl, UriKind.RelativeOrAbsolute));
+
+        partial void OnVideoUrlChanged(string? value)
+        {
+            _videoImg = null;
+        }
 
         [ObservableProperty]
         public partial string? Id { get; set; } = string.Empty;

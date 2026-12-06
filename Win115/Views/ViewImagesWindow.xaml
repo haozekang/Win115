@@ -167,8 +167,11 @@
                             HorizontalAlignment="Center"
                             VerticalAlignment="Center"
                             AutomationProperties.AccessibilityView="Raw"
-                            Source="{x:Bind ThumbImg, Mode=OneWay}"
-                            Stretch="Uniform" />
+                            DataContextChanged="ThumbImage_DataContextChanged"
+                            EffectiveViewportChanged="ThumbImage_EffectiveViewportChanged"
+                            Loaded="ThumbImage_Loaded"
+                            Stretch="Uniform"
+                            Tag="{x:Bind}" />
                     </ItemContainer>
                 </DataTemplate>
             </ItemsView.ItemTemplate>

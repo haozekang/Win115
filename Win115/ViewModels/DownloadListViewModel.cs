@@ -11,7 +11,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -68,16 +67,15 @@ namespace Win115.ViewModels
         /// <summary>
         /// 登出后，清理
         /// </summary>
-        public async void ClearData()
+        public void ClearData()
         {
             try
             {
                 var col = _db.GetCollection<DownloadTaskEntity>(CollectionResource.DownloadTask);
-                // 处理尚在队列，未读取到的任务
-                var downloads = DownloadQueue.Reader.ReadAllAsync();
-                await foreach (var down in downloads)
+                // 处理尚在队列，未读取到的任务（TryRead 避免等待一个永远不会结束的通道）
+                while (DownloadQueue.Reader.TryRead(out var down))
                 {
-                    var find = col.Query().Where(x => x.Id == down.TaskId).Single();
+                    var find = col.Query().Where(x => x.Id == down.TaskId).SingleOrDefault();
                     if (find is null)
                     {
                         continue;
@@ -93,7 +91,7 @@ namespace Win115.ViewModels
                 // 处理正在处理的任务
                 foreach (var down in DownloadItems)
                 {
-                    var find = col.Query().Where(x => x.Id == down.TaskId).Single();
+                    var find = col.Query().Where(x => x.Id == down.TaskId).SingleOrDefault();
                     if (find is null)
                     {
                         continue;
@@ -111,8 +109,79 @@ namespace Win115.ViewModels
                 }
                 DownloadItems.Clear();
             }
-            finally
+            catch (Exception ex)
             {
+                _ = LogHelper.Error(ex);
+            }
+        }
+
+        /// <summary>
+        /// 从数据库恢复当前账号的历史下载任务。
+        /// 应用重启后调用，保证下载列表不丢失；已存在于列表中的任务会被跳过，可安全重复调用。
+        /// </summary>
+        public async Task RestorePersistedTasksAsync()
+        {
+            var userId = User.UserId;
+            if (userId.IsBlank())
+            {
+                return;
+            }
+            try
+            {
+                var collection = _db.GetCollection<DownloadTaskEntity>(CollectionResource.DownloadTask);
+                // 按 Id 倒序取，保证恢复后列表顺序与运行期一致（新任务在最上面）
+                var entities = collection
+                    .Find(x => x.UserId == userId)
+                    .OrderByDescending(x => x.Id)
+                    .ToList();
+                if (entities.Count == 0)
+                {
+                    return;
+                }
+                if (App.DispatcherQueue is null)
+                {
+                    return;
+                }
+                await LogHelper.Trace($"恢复历史下载任务 {entities.Count} 条（用户 {userId}）");
+                await App.DispatcherQueue.EnqueueAsync(() =>
+                {
+                    var existingIds = DownloadItems
+                        .Where(item => item.TaskId is > 0)
+                        .Select(item => item.TaskId!.Value)
+                        .ToHashSet();
+                    foreach (var down in entities)
+                    {
+                        if (!existingIds.Add(down.Id))
+                        {
+                            continue;
+                        }
+                        DownloadItems.Add(new DownloadItemModel
+                        {
+                            TaskId = down.Id,
+                            Name = down.Name,
+                            Progress = down.Progress,
+                            Size = down.Size,
+                            ParentTaskId = down.ParentTaskId,
+                            IsFolder = down.IsFolder,
+                            TotalFiles = down.TotalFiles,
+                            State = down.State switch
+                            {
+                                DownloadTaskStateEnum.Failed => DownloadTaskStateEnum.Failed,
+                                DownloadTaskStateEnum.Completed => DownloadTaskStateEnum.Completed,
+                                DownloadTaskStateEnum.Canceled => DownloadTaskStateEnum.Canceled,
+                                _ => DownloadTaskStateEnum.Paused
+                            },
+                            SavePath = down.SavePath,
+                            PickCode = down.PickCode,
+                            Url = down.Url,
+                            SourceFolderId = down.SourceFolderId
+                        });
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                await LogHelper.Error(ex);
             }
         }
 
@@ -182,12 +251,16 @@ namespace Win115.ViewModels
                 {
                     if (task.State == DownloadTaskStateEnum.Queued)
                     {
+                        task.Speed = 0;
+                        task.RemainingTime = null;
                         task.State = DownloadTaskStateEnum.Downloading;
                     }
                 });
             }
             else
             {
+                task.Speed = 0;
+                task.RemainingTime = null;
                 task.State = DownloadTaskStateEnum.Downloading;
             }
             if (task.State != DownloadTaskStateEnum.Downloading)
@@ -223,19 +296,26 @@ namespace Win115.ViewModels
                             () => task.State == DownloadTaskStateEnum.Downloading,
                             async progress =>
                             {
+                                var progressValue = progress.TotalBytes > 0
+                                    ? progress.DownloadedBytes * 1.0 / progress.TotalBytes
+                                    : 0;
                                 entity.DownloadedSize = progress.DownloadedBytes;
-                                entity.Progress = progress.DownloadedBytes * 1.0 / progress.TotalBytes;
+                                entity.Size = progress.TotalBytes;
+                                entity.Progress = progressValue;
                                 entity.Segments = progress.Segments;
                                 collection.Update(entity);
                                 if (App.DispatcherQueue is not null)
                                 {
                                     await App.DispatcherQueue.EnqueueAsync(() =>
                                     {
-                                        task.Progress = entity.Progress;
+                                        task.Size = progress.TotalBytes;
+                                        task.Progress = progressValue;
                                         task.Speed = progress.BytesPerSecond;
-                                        task.RemainingTime = progress.BytesPerSecond > 0
-                                            ? TimeSpan.FromSeconds((progress.TotalBytes - progress.DownloadedBytes) / (double)progress.BytesPerSecond)
-                                            : null;
+                                        if (progress.BytesPerSecond > 0 && progress.TotalBytes > progress.DownloadedBytes)
+                                        {
+                                            task.RemainingTime = TimeSpan.FromSeconds(
+                                                (progress.TotalBytes - progress.DownloadedBytes) / (double)progress.BytesPerSecond);
+                                        }
                                     });
                                 }
                             });
@@ -264,14 +344,18 @@ namespace Win115.ViewModels
                     throw new InvalidOperationException("下载地址刷新后仍无法继续下载。");
                 }
 
+                var resultTotal = result.TotalBytes > 0 ? result.TotalBytes : task.Size.Value;
+                var resultProgress = resultTotal > 0 ? result.DownloadedBytes * 1.0 / resultTotal : 0;
+                entity.Size = resultTotal;
                 entity.DownloadedSize = result.DownloadedBytes;
-                entity.Progress = result.DownloadedBytes * 1.0 / task.Size.Value;
+                entity.Progress = resultProgress;
                 entity.Segments = result.Segments;
                 entity.State = result.IsCompleted ? DownloadTaskStateEnum.Completed : task.State;
                 collection.Update(entity);
                 await App.DispatcherQueue!.EnqueueAsync(() =>
                 {
-                    task.Progress = entity.Progress;
+                    task.Size = resultTotal;
+                    task.Progress = resultProgress;
                     task.Speed = 0;
                     task.RemainingTime = null;
                     if (result.IsCompleted)
@@ -304,133 +388,6 @@ namespace Win115.ViewModels
             return dto is { State: true, Data.Count: > 0 }
                 ? dto.Data.First().Value?.Url?.Url
                 : null;
-        }
-
-        private async Task DownloadFileLegacyAsync(DownloadItemModel task)
-        {
-            App.DispatcherQueue?.TryEnqueue(() =>
-            {
-                task.State = DownloadTaskStateEnum.Downloading;
-            });
-            var uri = new Uri(task.Url!);
-            var baseUri = new Uri($"{uri.Scheme}://{uri.Authority}");
-            var handler = new TokenRefreshHandler();
-            handler.InnerHandler = new HttpClientHandler();
-            using var client = new HttpClient(handler);
-            client.BaseAddress = baseUri;
-            var headReq = new HttpRequestMessage(HttpMethod.Head, uri.PathAndQuery);
-            var headRes = await client.SendAsync(headReq);
-            var col = _db.GetCollection<DownloadTaskEntity>(CollectionResource.DownloadTask);
-            var find = col.Query().Where(x => x.Id == task.TaskId).Single();
-            var downReq = new HttpRequestMessage(HttpMethod.Get, uri.PathAndQuery);
-            if (find is null)
-            {
-                App.DispatcherQueue?.TryEnqueue(() =>
-                {
-                    task.State = DownloadTaskStateEnum.Failed;
-                });
-                return;
-            }
-            var jump = find.DownloadedSize ?? 0;
-            downReq.Headers.Range = new RangeHeaderValue(jump, null);
-            try
-            {
-                using var downRes = await client.SendAsync(downReq, HttpCompletionOption.ResponseHeadersRead);
-                downRes.EnsureSuccessStatusCode();
-                long? totalBytes = downRes.Content.Headers.ContentLength + jump;
-                if (jump == 0)
-                {
-                    find.Size = totalBytes;
-                    col.Update(find);
-                }
-                await using Stream input = await downRes.Content.ReadAsStreamAsync();
-                await using FileStream output = new FileStream(
-                    task.SavePath!,
-                    FileMode.OpenOrCreate,
-                    FileAccess.Write,
-                    FileShare.None,
-                    bufferSize: 1024,
-                    useAsync: true);
-                // 移动到已经下载的位置
-                output.Seek(jump, SeekOrigin.Begin);
-                byte[] buffer = new byte[10 * 1024];
-                long totalRead = jump;
-                int bytesRead;
-                // 复制到文件
-                Stopwatch stopwatch = Stopwatch.StartNew();
-                long bytesSinceLastReport = 0;
-                long lastReportMilliseconds = 0;
-
-                while ((bytesRead = await input.ReadAsync(buffer.AsMemory(0, buffer.Length))) > 0)
-                {
-                    // 写入文件
-                    await output.WriteAsync(buffer.AsMemory(0, bytesRead));
-                    await output.FlushAsync();
-                    if (task.State != DownloadTaskStateEnum.Downloading)
-                    {
-                        break;
-                    }
-                    // 更新统计
-                    totalRead += bytesRead;
-                    bytesSinceLastReport += bytesRead;
-
-                    // 记录下载进度
-                    find.DownloadedSize = totalRead;
-                    col.Update(find);
-
-                    // 每 500ms 报一次进度
-                    long elapsedMs = stopwatch.ElapsedMilliseconds;
-                    if (elapsedMs - lastReportMilliseconds >= 500)
-                    {
-                        double intervalSeconds =
-                            (elapsedMs - lastReportMilliseconds) / 1000.0;
-
-                        double speed = bytesSinceLastReport / intervalSeconds; // B/s
-
-                        App.DispatcherQueue?.TryEnqueue(() =>
-                        {
-                            if (totalBytes != 0)
-                            {
-                                task.Progress = totalRead * 1.0 / totalBytes;
-                            }
-                            task.Speed = (long)speed;
-                        });
-
-                        bytesSinceLastReport = 0;
-                        lastReportMilliseconds = elapsedMs;
-                    }
-                }
-
-                // 最后再报告一次
-                double averageSpeed = totalRead / Math.Max(1, stopwatch.Elapsed.TotalSeconds);
-                await App.DispatcherQueue!.EnqueueAsync(() =>
-                {
-                    if (totalBytes != 0)
-                    {
-                        task.Progress = totalRead * 1.0/ totalBytes;
-                    }
-                    task.Speed = (long)averageSpeed;
-                    // 防击穿
-                    if (totalRead >= totalBytes)
-                    {
-                        task.State = DownloadTaskStateEnum.Completed;
-                    }
-                });
-                // 确保写入磁盘（可选）
-                await output.FlushAsync();
-                find.DownloadedSize = totalRead;
-                find.State = task.State;
-                find.Progress = totalRead * 1.0/ totalBytes;
-                col.Update(find);
-            }
-            catch (Exception ex)
-            {
-                App.DispatcherQueue?.TryEnqueue(() =>
-                {
-                    task.State = DownloadTaskStateEnum.Failed;
-                });
-                Debug.WriteLine(ex);
-            }
         }
 
         /// <summary>
